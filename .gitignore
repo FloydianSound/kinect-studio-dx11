@@ -1,0 +1,6 @@
+build/
+dist/
+settings.json
+imgui.ini
+*.user
+*.pdb

@@ -1,0 +1,187 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+
+enum class OutputResolution : int
+{
+    HD_1920x1080   = 0,
+    HD_1280x720    = 1,
+    Native_512x424 = 2,
+    Custom         = 3
+};
+
+enum class CustomScaleMode : int
+{
+    Crop    = 0, // Fill custom frame, center-cropping source (1:1 aspect) — default
+    Fit     = 1, // Show full 16:9 frame inside custom frame with bars (1:1 aspect)
+    Stretch = 2  // Stretch full 16:9 source to fill custom WxH
+};
+
+enum class GreenscreenMode : int
+{
+    BodyOrDepth = 0,
+    BodyIndex = 1,
+    BodyIndexDepthGate = 2,
+    DepthKey = 3,
+    DepthKeyInverted = 4,
+    IrIntensity = 5,
+    Opaque = 6
+};
+
+enum class HardwareExposureMode : int
+{
+    FullyAuto = 0, // Kinect firmware auto (drops to 15 FPS in low light)
+    SemiAuto  = 1, // Fixed exposure time + auto gain (DEFAULT: locks 30 FPS)
+    Manual    = 2  // Fixed integration time + manual analog & digital gain
+};
+
+enum class HardwareWhiteBalanceMode : int
+{
+    Auto   = 0,
+    Manual = 1
+};
+
+struct CameraControlSettings
+{
+    HardwareExposureMode exposureMode = HardwareExposureMode::SemiAuto;
+    float exposureCompensation = 0.0f;
+    float semiAutoExposure = 25.0f;
+    float manualIntegrationMs = 30.0f;
+    float manualAnalogGain = 5.33f;
+    float manualDigitalGain = 1.0f;
+    HardwareWhiteBalanceMode whiteBalanceMode = HardwareWhiteBalanceMode::Auto;
+    float redGain = 1.0f;
+    float greenGain = 1.0f;
+    float blueGain = 1.0f;
+    int   powerlineHz = 60;
+};
+
+enum class StudioViewMode : int
+{
+    Grid2x2    = 0, // Primary 2x2: Output RGBA, Color, IR+Alpha, Depth+Alpha
+    Grid3x3All = 1, // All 9 feeds
+    SingleHero = 2
+};
+
+enum class DepthFeedStyle : int
+{
+    GrayscaleNearWhite = 0, // BGRA8: Near=1.0, Far=0.0
+    Colormap           = 1, // BGRA8: cyan-teal-amber preview colormap
+    Raw16Bit           = 2  // RGBA16_UNORM: mm/65535 precision for TouchDesigner
+};
+
+enum class SensorsPackMode : int
+{
+    DepthIrMaskOpaque = 0, // R=Depth(0..1), G=Active IR, B=Body Mask, A=1.0
+    Depth16HiLoIrMask = 1  // R=Depth16 Hi byte, G=Depth16 Lo byte, B=Active IR, A=Body Mask
+};
+
+struct AppSettings
+{
+    // Sensor
+    bool autoConnect = true;
+
+    // Output resolution (shared across all 6 processed Spout2 feeds; raw extras stay native)
+    OutputResolution outputResolution = OutputResolution::HD_1920x1080;
+    int customWidth = 1280;
+    int customHeight = 720;
+    CustomScaleMode customScaleMode = CustomScaleMode::Crop;
+    float customCropOffsetX = 0.0f; // -1.0 (left) .. +1.0 (right) when cropping horizontally
+    float customCropOffsetY = 0.0f; // -1.0 (top)  .. +1.0 (bottom) when cropping vertically
+
+    bool UsesDepthMapping() const { return outputResolution != OutputResolution::Native_512x424; }
+    void GetOutputDimensions(uint32_t& outW, uint32_t& outH) const;
+
+    // Spout2 DX11 primary keyed RGBA senders (default ON)
+    bool spoutRgbaEnabled      = true;  // kinect_v2_rgba
+    bool spoutIrRgbaEnabled    = true;  // kinect_v2_ir_rgba
+    bool spoutDepthRgbaEnabled = true;  // kinect_v2_depth_rgba
+
+    // Spout2 DX11 specialty / advanced senders (default OFF)
+    bool spoutColorEnabled     = false; // kinect_v2_color
+    bool spoutIrEnabled        = false; // kinect_v2_ir
+    bool spoutDepthEnabled     = false; // kinect_v2_depth
+    bool spoutMaskEnabled      = false; // kinect_v2_mask
+    bool spoutSensorsEnabled   = false; // kinect_v2_sensors
+    bool spoutHybridEnabled    = false; // kinect_v2_hybrid
+
+    // Multi-feed formatting
+    DepthFeedStyle  depthFeedStyle        = DepthFeedStyle::GrayscaleNearWhite;
+    SensorsPackMode sensorsPackMode       = SensorsPackMode::DepthIrMaskOpaque;
+    float           hybridIrBlend         = 0.85f;
+    float           hybridChromaBoost     = 1.15f;
+    bool            hybridApplyMask       = false;
+
+    // Hardware Color Camera Exposure (NuiSensorLib) — defaults to Semi-Auto 30 FPS lock
+    HardwareExposureMode hwExposureMode = HardwareExposureMode::SemiAuto;
+    float hwExposureCompensation = 0.0f;   // -2.0 .. +2.0 (FullyAuto)
+    float hwSemiAutoExposure = 25.0f;      // 1.0 .. 100.0 (25.0 -> 160.0 -> ~16 ms, 30 FPS)
+    float hwManualIntegrationMs = 30.0f;   // 1.0 .. 100.0 ms (<= 33.3 keeps 30 FPS)
+    float hwManualAnalogGain = 5.33f;      // 1.0 .. 8.0
+    float hwManualDigitalGain = 1.0f;      // 1.0 .. 4.0
+    HardwareWhiteBalanceMode hwWhiteBalanceMode = HardwareWhiteBalanceMode::Auto;
+    float hwRedGain = 1.0f;                // 1.0 .. 4.0
+    float hwGreenGain = 1.0f;              // 1.0 .. 4.0
+    float hwBlueGain = 1.0f;               // 1.0 .. 4.0
+    int   hwPowerlineHz = 60;              // 50 or 60
+
+    CameraControlSettings ToCameraControlSettings() const
+    {
+        CameraControlSettings c{};
+        c.exposureMode = hwExposureMode;
+        c.exposureCompensation = hwExposureCompensation;
+        c.semiAutoExposure = hwSemiAutoExposure;
+        c.manualIntegrationMs = hwManualIntegrationMs;
+        c.manualAnalogGain = hwManualAnalogGain;
+        c.manualDigitalGain = hwManualDigitalGain;
+        c.whiteBalanceMode = hwWhiteBalanceMode;
+        c.redGain = hwRedGain;
+        c.greenGain = hwGreenGain;
+        c.blueGain = hwBlueGain;
+        c.powerlineHz = hwPowerlineHz;
+        return c;
+    }
+
+    // HLSL Compute Depth Cleanup
+    bool  depthCleanupEnabled = true;
+    float temporalEma = 0.45f;
+    float temporalJumpMm = 120.0f;
+    int   dirtyDepthHoldFrames = 3;
+    bool  holeCloseEnabled = true;
+    bool  bilateralEnabled = true;
+    float bilateralSigmaRangeMm = 45.0f;
+    float bilateralStrength = 0.70f;
+
+    // obs-kinect HLSL Greenscreen pipeline
+    GreenscreenMode greenscreenMode = GreenscreenMode::BodyOrDepth;
+    bool  extendedDepthRange = false;
+    float minDepthMm = 500.0f;
+    float maxDepthMm = 3200.0f;
+    float farFadeMm = 150.0f;
+    float irThreshold = 0.15f;
+    float irSoftness = 0.08f;
+    int   maskChoke = 0;
+    int   maskBlurPasses = 2;
+    bool  rgbEdgeSnapEnabled = false;
+    float rgbEdgeSnapStrength = 0.65f;
+    float rgbEdgeSnapColorSigma = 0.12f;
+    bool  premultiplyAlpha = false;
+    float exposureEv = 0.0f;
+    float gain = 1.0f;
+    float irPreviewGain = 4.0f;
+
+    // UI
+    StudioViewMode viewMode = StudioViewMode::Grid2x2;
+    int  heroFeedIndex = 0; // 0..8 across all 9 feeds
+    bool showCheckerboard = true;
+
+    void ClampDepthRangeToMode();
+    float MinAllowedDepthMm() const { return extendedDepthRange ? 350.0f : 500.0f; }
+    float MaxAllowedDepthMm() const { return extendedDepthRange ? 8000.0f : 4500.0f; }
+};
+
+std::filesystem::path GetExecutableDir();
+std::filesystem::path GetSettingsPath();
+bool LoadSettings(AppSettings& outSettings);
+bool SaveSettings(const AppSettings& settings);

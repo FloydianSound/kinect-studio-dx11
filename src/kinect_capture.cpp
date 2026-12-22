@@ -1,0 +1,674 @@
+#include "kinect_capture.h"
+#include "kinect_camera_control.h"
+
+#include <Windows.h>
+#include <Kinect.h>
+
+#include <chrono>
+#include <cstdio>
+
+namespace
+{
+    template <typename T>
+    void SafeRelease(T*& ptr)
+    {
+        if (ptr)
+        {
+            ptr->Release();
+            ptr = nullptr;
+        }
+    }
+
+    constexpr size_t kColorPixels = static_cast<size_t>(KinectCapture::kColorWidth) * KinectCapture::kColorHeight;
+    constexpr size_t kDepthPixels = static_cast<size_t>(KinectCapture::kDepthWidth) * KinectCapture::kDepthHeight;
+}
+
+KinectCapture::KinectCapture()
+{
+    m_colorBgra.resize(kColorPixels * 4, 0);
+    m_depthMm.resize(kDepthPixels, 0);
+    m_irData.resize(kDepthPixels, 0);
+    m_bodyIndex.resize(kDepthPixels, 255);
+    m_depthMapRG32.resize(kColorPixels * 2, -1.0f);
+    m_colorMapRG32.resize(kDepthPixels * 2, -1.0f);
+}
+
+KinectCapture::~KinectCapture()
+{
+    Disconnect();
+}
+
+void KinectCapture::ReleaseSensor()
+{
+    auto* bodyReader = static_cast<IBodyFrameReader*>(m_bodyReader);
+    auto* bodyIndexReader = static_cast<IBodyIndexFrameReader*>(m_bodyIndexReader);
+    auto* irReader = static_cast<IInfraredFrameReader*>(m_irReader);
+    auto* colorReader = static_cast<IColorFrameReader*>(m_colorReader);
+    auto* depthReader = static_cast<IDepthFrameReader*>(m_depthReader);
+    auto* mapper = static_cast<ICoordinateMapper*>(m_mapper);
+    auto* sensor = static_cast<IKinectSensor*>(m_sensor);
+
+    SafeRelease(bodyReader);
+    SafeRelease(bodyIndexReader);
+    SafeRelease(irReader);
+    SafeRelease(colorReader);
+    SafeRelease(depthReader);
+    SafeRelease(mapper);
+    if (sensor)
+    {
+        sensor->Close();
+        SafeRelease(sensor);
+    }
+
+    m_bodyReader = nullptr;
+    m_bodyIndexReader = nullptr;
+    m_irReader = nullptr;
+    m_colorReader = nullptr;
+    m_depthReader = nullptr;
+    m_mapper = nullptr;
+    m_sensor = nullptr;
+}
+
+bool KinectCapture::Connect()
+{
+    if (m_running.load())
+        return true;
+
+    auto setStatus = [&](const std::string& s) {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_statusText = s;
+    };
+    setStatus("Connecting...");
+
+    IKinectSensor* sensor = nullptr;
+    if (FAILED(GetDefaultKinectSensor(&sensor)) || !sensor)
+    {
+        setStatus("No Kinect v2 sensor found");
+        return false;
+    }
+    if (FAILED(sensor->Open()))
+    {
+        setStatus("Failed to open Kinect v2 sensor");
+        SafeRelease(sensor);
+        return false;
+    }
+
+    ICoordinateMapper* mapper = nullptr;
+    if (FAILED(sensor->get_CoordinateMapper(&mapper)) || !mapper)
+    {
+        setStatus("Failed to get ICoordinateMapper");
+        sensor->Close();
+        SafeRelease(sensor);
+        return false;
+    }
+
+    IDepthFrameReader* depthReader = nullptr;
+    IColorFrameReader* colorReader = nullptr;
+    IInfraredFrameReader* irReader = nullptr;
+    IBodyIndexFrameReader* bodyIndexReader = nullptr;
+    IBodyFrameReader* bodyReader = nullptr;
+
+    {
+        IDepthFrameSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_DepthFrameSource(&src)) && src)
+        {
+            src->OpenReader(&depthReader);
+            SafeRelease(src);
+        }
+    }
+    {
+        IColorFrameSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_ColorFrameSource(&src)) && src)
+        {
+            src->OpenReader(&colorReader);
+            SafeRelease(src);
+        }
+    }
+    {
+        IInfraredFrameSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_InfraredFrameSource(&src)) && src)
+        {
+            src->OpenReader(&irReader);
+            SafeRelease(src);
+        }
+    }
+    {
+        IBodyIndexFrameSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_BodyIndexFrameSource(&src)) && src)
+        {
+            src->OpenReader(&bodyIndexReader);
+            SafeRelease(src);
+        }
+    }
+    {
+        IBodyFrameSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_BodyFrameSource(&src)) && src)
+        {
+            src->OpenReader(&bodyReader);
+            SafeRelease(src);
+        }
+    }
+
+    m_sensor = sensor;
+    m_mapper = mapper;
+    m_depthReader = depthReader;
+    m_colorReader = colorReader;
+    m_irReader = irReader;
+    m_bodyIndexReader = bodyIndexReader;
+    m_bodyReader = bodyReader;
+
+    if (!depthReader)
+    {
+        setStatus("Failed to open IDepthFrameReader");
+        ReleaseSensor();
+        return false;
+    }
+
+    wchar_t uniqueId[256]{};
+    sensor->get_UniqueKinectId(static_cast<UINT>(std::size(uniqueId)), uniqueId);
+
+    m_connected.store(true);
+    m_running.store(true);
+    setStatus("Connected");
+
+    m_depthThread = std::thread(
+        &KinectCapture::DepthWorkerLoop, this,
+        m_depthReader, m_irReader, m_bodyIndexReader, m_bodyReader, m_mapper, m_sensor);
+
+    if (colorReader)
+    {
+        m_colorThread = std::thread(
+            &KinectCapture::ColorWorkerLoop, this,
+            m_colorReader, std::wstring(uniqueId));
+    }
+
+    return true;
+}
+
+void KinectCapture::Disconnect()
+{
+    if (!m_running.exchange(false))
+        return;
+
+    if (m_colorThread.joinable())
+        m_colorThread.join();
+    if (m_depthThread.joinable())
+        m_depthThread.join();
+
+    ReleaseSensor();
+    m_connected.store(false);
+
+    {
+        std::lock_guard<std::mutex> lock(m_depthMutex);
+        m_isAvailable = false;
+        m_depthFps = 0.0f;
+        m_trackedBodies = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_colorMutex);
+        m_colorFps = 0.0f;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_statusText = "Disconnected";
+    }
+}
+
+void KinectCapture::SetOutputResolution(OutputResolution res)
+{
+    m_targetResolution.store(static_cast<int>(res));
+}
+
+void KinectCapture::SetNeedDepthMap(bool needed)
+{
+    m_needDepthMap.store(needed);
+}
+
+void KinectCapture::SetNeedColorMap(bool needed)
+{
+    m_needColorMap.store(needed);
+}
+
+void KinectCapture::SetCameraControlSettings(const CameraControlSettings& cfg)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_colorMutex);
+        m_camSettings = cfg;
+    }
+    m_camSettingsVersion.fetch_add(1);
+}
+
+void KinectCapture::RequestReapplyCameraSettings()
+{
+    m_camSettingsVersion.fetch_add(1);
+}
+
+std::string KinectCapture::GetStatusText() const
+{
+    std::lock_guard<std::mutex> lock(m_statusMutex);
+    return m_statusText;
+}
+
+void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
+{
+    // Pre-size snapshot buffers once so O(1) swap keeps all worker buffers at full capacity
+    if (snap.colorBgra.size() != kColorPixels * 4)
+        snap.colorBgra.resize(kColorPixels * 4, 0);
+    if (snap.depthMm.size() != kDepthPixels)
+        snap.depthMm.resize(kDepthPixels, 0);
+    if (snap.irData.size() != kDepthPixels)
+        snap.irData.resize(kDepthPixels, 0);
+    if (snap.bodyIndex.size() != kDepthPixels)
+        snap.bodyIndex.resize(kDepthPixels, 255);
+    if (snap.depthMapRG32.size() != kColorPixels * 2)
+        snap.depthMapRG32.resize(kColorPixels * 2, -1.0f);
+    if (snap.colorMapRG32.size() != kDepthPixels * 2)
+        snap.colorMapRG32.resize(kDepthPixels * 2, -1.0f);
+
+    snap.hasNewColor = false;
+    snap.hasNewDepth = false;
+    snap.hasNewIr = false;
+    snap.hasNewBodyIndex = false;
+    snap.hasNewDepthMap = false;
+    snap.hasNewColorMap = false;
+    snap.isConnected = m_connected.load();
+
+    // 1. Color + HW telemetry (dedicated lock)
+    {
+        std::lock_guard<std::mutex> lock(m_colorMutex);
+        snap.colorFps = m_colorFps;
+        snap.colorFrameCount = m_colorFrameCount;
+        snap.hwControlAvailable = m_hwControlAvailable;
+        snap.hwExposureMs = m_hwExposureMs;
+        snap.hwFrameIntervalMs = m_hwFrameIntervalMs;
+        snap.hwGain = m_hwGain;
+        snap.hwGamma = m_hwGamma;
+
+        if (m_colorSeq != snap.colorSeq)
+        {
+            snap.colorBgra.swap(m_colorBgra);
+            snap.colorSeq = m_colorSeq;
+            snap.hasNewColor = true;
+        }
+    }
+
+    // 2. Depth + IR + BodyIndex + Mapping (dedicated lock)
+    {
+        std::lock_guard<std::mutex> lock(m_depthMutex);
+        snap.isAvailable = m_isAvailable;
+        snap.trackedBodies = m_trackedBodies;
+        snap.depthFps = m_depthFps;
+        snap.depthFrameCount = m_depthFrameCount;
+        snap.irFrameCount = m_irFrameCount;
+        snap.bodyIndexFrameCount = m_bodyIndexFrameCount;
+
+        if (m_depthSeq != snap.depthSeq)
+        {
+            snap.depthMm.swap(m_depthMm);
+            snap.depthSeq = m_depthSeq;
+            snap.hasNewDepth = true;
+        }
+        if (m_irSeq != snap.irSeq)
+        {
+            snap.irData.swap(m_irData);
+            snap.irSeq = m_irSeq;
+            snap.hasNewIr = true;
+        }
+        if (m_bodyIndexSeq != snap.bodyIndexSeq)
+        {
+            snap.bodyIndex.swap(m_bodyIndex);
+            snap.bodyIndexSeq = m_bodyIndexSeq;
+            snap.hasNewBodyIndex = true;
+        }
+        if (m_depthMapSeq != snap.depthMapSeq)
+        {
+            snap.depthMapRG32.swap(m_depthMapRG32);
+            snap.depthMapSeq = m_depthMapSeq;
+            snap.hasNewDepthMap = true;
+        }
+        if (m_colorMapSeq != snap.colorMapSeq)
+        {
+            snap.colorMapRG32.swap(m_colorMapRG32);
+            snap.colorMapSeq = m_colorMapSeq;
+            snap.hasNewColorMap = true;
+        }
+    }
+}
+
+void KinectCapture::ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId)
+{
+    auto* colorReader = static_cast<IColorFrameReader*>(colorReaderPtr);
+    WAITABLE_HANDLE colorEvent = 0;
+    colorReader->SubscribeFrameArrived(&colorEvent);
+
+    // Open direct NuiSensorLib handle for hardware RGB exposure/WB/anti-flicker control
+    KinectCameraControl cameraControl;
+    const bool hwCtrlOpen = cameraControl.Open(uniqueId.c_str());
+    {
+        std::lock_guard<std::mutex> lock(m_colorMutex);
+        m_hwControlAvailable = hwCtrlOpen;
+    }
+    if (!hwCtrlOpen)
+    {
+        std::fprintf(stderr, "Warning: NuiSensorLib camera control unavailable (%s)\n", cameraControl.GetLastError().c_str());
+    }
+
+    std::vector<uint8_t> localColor(kColorPixels * 4, 0);
+    bool firstColorFrameSeen = false;
+    uint64_t appliedCamSettingsVer = 0;
+
+    auto fpsWindowStart = std::chrono::steady_clock::now();
+    uint32_t winColorCount = 0;
+
+    while (m_running.load())
+    {
+        if (colorEvent)
+            WaitForSingleObject(reinterpret_cast<HANDLE>(colorEvent), 50);
+        else
+            Sleep(10);
+
+        if (!m_running.load())
+            break;
+
+        bool gotColor = false;
+        bool gotHwTelemetry = false;
+        float hwExposureMs = 0.0f;
+        float hwFrameIntervalMs = 0.0f;
+        float hwGain = 0.0f;
+        float hwGamma = 0.0f;
+
+        IColorFrame* frame = nullptr;
+        if (SUCCEEDED(colorReader->AcquireLatestFrame(&frame)) && frame)
+        {
+            if (SUCCEEDED(frame->CopyConvertedFrameDataToArray(
+                    static_cast<UINT>(localColor.size()), localColor.data(), ColorImageFormat_Bgra)))
+            {
+                gotColor = true;
+                firstColorFrameSeen = true;
+                ++winColorCount;
+            }
+
+            IColorCameraSettings* cs = nullptr;
+            if (SUCCEEDED(frame->get_ColorCameraSettings(&cs)) && cs)
+            {
+                TIMESPAN expTs = 0, intTs = 0;
+                if (SUCCEEDED(cs->get_ExposureTime(&expTs)))
+                    hwExposureMs = static_cast<float>(expTs) / 10000.0f;
+                if (SUCCEEDED(cs->get_FrameInterval(&intTs)))
+                    hwFrameIntervalMs = static_cast<float>(intTs) / 10000.0f;
+                cs->get_Gain(&hwGain);
+                cs->get_Gamma(&hwGamma);
+                gotHwTelemetry = true;
+                SafeRelease(cs);
+            }
+
+            SafeRelease(frame);
+        }
+
+        // Wait until first Color frame arrives so KinectService.exe won't overwrite initial settings
+        if (hwCtrlOpen && firstColorFrameSeen)
+        {
+            const uint64_t targetVer = m_camSettingsVersion.load();
+            if (targetVer != appliedCamSettingsVer)
+            {
+                CameraControlSettings cfgCopy;
+                {
+                    std::lock_guard<std::mutex> lock(m_colorMutex);
+                    cfgCopy = m_camSettings;
+                }
+                cameraControl.ApplySettings(cfgCopy);
+                appliedCamSettingsVer = targetVer;
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - fpsWindowStart).count();
+        bool updateFps = false;
+        float newColorFps = 0.0f;
+        if (elapsed >= 0.5)
+        {
+            newColorFps = static_cast<float>(winColorCount / elapsed);
+            winColorCount = 0;
+            fpsWindowStart = now;
+            updateFps = true;
+        }
+
+        if (gotColor || gotHwTelemetry || updateFps)
+        {
+            std::lock_guard<std::mutex> lock(m_colorMutex);
+            if (gotColor)
+            {
+                m_colorBgra.swap(localColor); // O(1) pointer swap!
+                ++m_colorSeq;
+                ++m_colorFrameCount;
+            }
+            if (gotHwTelemetry)
+            {
+                m_hwExposureMs = hwExposureMs;
+                m_hwFrameIntervalMs = hwFrameIntervalMs;
+                m_hwGain = hwGain;
+                m_hwGamma = hwGamma;
+            }
+            if (updateFps)
+            {
+                m_colorFps = newColorFps;
+            }
+        }
+    }
+
+    cameraControl.Close(true);
+    if (colorEvent)
+        colorReader->UnsubscribeFrameArrived(colorEvent);
+}
+
+void KinectCapture::DepthWorkerLoop(
+    void* depthReaderPtr,
+    void* irReaderPtr,
+    void* bodyIndexReaderPtr,
+    void* bodyReaderPtr,
+    void* mapperPtr,
+    void* sensorPtr)
+{
+    auto* depthReader = static_cast<IDepthFrameReader*>(depthReaderPtr);
+    auto* irReader = static_cast<IInfraredFrameReader*>(irReaderPtr);
+    auto* bodyIndexReader = static_cast<IBodyIndexFrameReader*>(bodyIndexReaderPtr);
+    auto* bodyReader = static_cast<IBodyFrameReader*>(bodyReaderPtr);
+    auto* mapper = static_cast<ICoordinateMapper*>(mapperPtr);
+    auto* sensor = static_cast<IKinectSensor*>(sensorPtr);
+
+    WAITABLE_HANDLE depthEvent = 0;
+    depthReader->SubscribeFrameArrived(&depthEvent);
+
+    std::vector<uint16_t> localDepth(kDepthPixels, 0);
+    std::vector<uint16_t> localDepthForMap(kDepthPixels, 0);
+    std::vector<uint16_t> localIr(kDepthPixels, 0);
+    std::vector<uint8_t>  localBodyIndex(kDepthPixels, 255);
+    std::vector<float>    localDepthMap(kColorPixels * 2, -1.0f);
+    std::vector<float>    localColorMap(kDepthPixels * 2, -1.0f);
+
+    static_assert(sizeof(DepthSpacePoint) == sizeof(float) * 2, "DepthSpacePoint layout mismatch");
+    static_assert(sizeof(ColorSpacePoint) == sizeof(float) * 2, "ColorSpacePoint layout mismatch");
+
+    bool haveDepth = false;
+    bool lastNeedDepthMap = false;
+    bool lastNeedColorMap = false;
+
+    auto fpsWindowStart = std::chrono::steady_clock::now();
+    uint32_t winDepthCount = 0;
+
+    while (m_running.load())
+    {
+        if (depthEvent)
+            WaitForSingleObject(reinterpret_cast<HANDLE>(depthEvent), 50);
+        else
+            Sleep(10);
+
+        if (!m_running.load())
+            break;
+
+        BOOLEAN avail = FALSE;
+        sensor->get_IsAvailable(&avail);
+
+        bool gotDepth = false;
+        bool gotIr = false;
+        bool gotBodyIndex = false;
+        bool gotDepthMap = false;
+        bool gotColorMap = false;
+        int trackedBodies = -1;
+
+        // 1. Depth frame
+        {
+            IDepthFrame* frame = nullptr;
+            if (SUCCEEDED(depthReader->AcquireLatestFrame(&frame)) && frame)
+            {
+                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localDepthForMap.data())))
+                {
+                    localDepth = localDepthForMap;
+                    gotDepth = true;
+                    haveDepth = true;
+                    ++winDepthCount;
+                }
+                SafeRelease(frame);
+            }
+        }
+
+        // 2. Coordinate mapping directly into RG32F buffers (HLSL handles isfinite checks on GPU!)
+        const bool wantDepthMap = m_needDepthMap.load();
+        const bool wantColorMap = m_needColorMap.load();
+        if (haveDepth && (gotDepth || wantDepthMap != lastNeedDepthMap || wantColorMap != lastNeedColorMap))
+        {
+            if (wantDepthMap)
+            {
+                if (SUCCEEDED(mapper->MapColorFrameToDepthSpace(
+                        static_cast<UINT>(kDepthPixels), localDepthForMap.data(),
+                        static_cast<UINT>(kColorPixels),
+                        reinterpret_cast<DepthSpacePoint*>(localDepthMap.data()))))
+                {
+                    gotDepthMap = true;
+                }
+            }
+            if (wantColorMap)
+            {
+                if (SUCCEEDED(mapper->MapDepthFrameToColorSpace(
+                        static_cast<UINT>(kDepthPixels), localDepthForMap.data(),
+                        static_cast<UINT>(kDepthPixels),
+                        reinterpret_cast<ColorSpacePoint*>(localColorMap.data()))))
+                {
+                    gotColorMap = true;
+                }
+            }
+            lastNeedDepthMap = wantDepthMap;
+            lastNeedColorMap = wantColorMap;
+        }
+
+        // 3. Infrared frame (non-blocking)
+        if (irReader)
+        {
+            IInfraredFrame* frame = nullptr;
+            if (SUCCEEDED(irReader->AcquireLatestFrame(&frame)) && frame)
+            {
+                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localIr.data())))
+                    gotIr = true;
+                SafeRelease(frame);
+            }
+        }
+
+        // 4. BodyIndex frame (non-blocking)
+        if (bodyIndexReader)
+        {
+            IBodyIndexFrame* frame = nullptr;
+            if (SUCCEEDED(bodyIndexReader->AcquireLatestFrame(&frame)) && frame)
+            {
+                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localBodyIndex.data())))
+                    gotBodyIndex = true;
+                SafeRelease(frame);
+            }
+        }
+
+        // 5. Body frame (count tracked bodies)
+        if (bodyReader)
+        {
+            IBodyFrame* frame = nullptr;
+            if (SUCCEEDED(bodyReader->AcquireLatestFrame(&frame)) && frame)
+            {
+                IBody* bodies[BODY_COUNT]{};
+                if (SUCCEEDED(frame->GetAndRefreshBodyData(BODY_COUNT, bodies)))
+                {
+                    int count = 0;
+                    for (int i = 0; i < BODY_COUNT; ++i)
+                    {
+                        if (bodies[i])
+                        {
+                            BOOLEAN tracked = FALSE;
+                            if (SUCCEEDED(bodies[i]->get_IsTracked(&tracked)) && tracked)
+                                ++count;
+                            SafeRelease(bodies[i]);
+                        }
+                    }
+                    trackedBodies = count;
+                }
+                SafeRelease(frame);
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - fpsWindowStart).count();
+        bool updateFps = false;
+        float newDepthFps = 0.0f;
+        if (elapsed >= 0.5)
+        {
+            newDepthFps = static_cast<float>(winDepthCount / elapsed);
+            winDepthCount = 0;
+            fpsWindowStart = now;
+            updateFps = true;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_depthMutex);
+            m_isAvailable = (avail != FALSE);
+            if (gotDepth)
+            {
+                m_depthMm.swap(localDepth);
+                ++m_depthSeq;
+                ++m_depthFrameCount;
+            }
+            if (gotIr)
+            {
+                m_irData.swap(localIr);
+                ++m_irSeq;
+                ++m_irFrameCount;
+            }
+            if (gotBodyIndex)
+            {
+                m_bodyIndex.swap(localBodyIndex);
+                ++m_bodyIndexSeq;
+                ++m_bodyIndexFrameCount;
+            }
+            if (gotDepthMap)
+            {
+                m_depthMapRG32.swap(localDepthMap);
+                ++m_depthMapSeq;
+            }
+            if (gotColorMap)
+            {
+                m_colorMapRG32.swap(localColorMap);
+                ++m_colorMapSeq;
+            }
+            if (trackedBodies >= 0)
+            {
+                m_trackedBodies = trackedBodies;
+            }
+            if (updateFps)
+            {
+                m_depthFps = newDepthFps;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_statusMutex);
+            m_statusText = (avail != FALSE) ? "Live" : "Waiting for sensor...";
+        }
+    }
+
+    if (depthEvent)
+        depthReader->UnsubscribeFrameArrived(depthEvent);
+}

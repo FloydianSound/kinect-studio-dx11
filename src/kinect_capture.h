@@ -1,0 +1,137 @@
+#pragma once
+
+#include "settings.h"
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct KinectFrameSnapshot
+{
+    uint64_t colorSeq = 0;
+    uint64_t depthSeq = 0;
+    uint64_t irSeq = 0;
+    uint64_t bodyIndexSeq = 0;
+    uint64_t depthMapSeq = 0;
+    uint64_t colorMapSeq = 0;
+
+    bool hasNewColor = false;
+    bool hasNewDepth = false;
+    bool hasNewIr = false;
+    bool hasNewBodyIndex = false;
+    bool hasNewDepthMap = false;
+    bool hasNewColorMap = false;
+
+    std::vector<uint8_t>  colorBgra;    // 1920 * 1080 * 4
+    std::vector<uint16_t> depthMm;      // 512 * 424
+    std::vector<uint16_t> irData;       // 512 * 424
+    std::vector<uint8_t>  bodyIndex;    // 512 * 424
+    std::vector<float>    depthMapRG32; // 1920 * 1080 * 2 (Color -> Depth px)
+    std::vector<float>    colorMapRG32; // 512 * 424 * 2   (Depth -> Color px)
+
+    int      trackedBodies = 0;
+    bool     isConnected = false;
+    bool     isAvailable = false;
+    float    colorFps = 0.0f;
+    float    depthFps = 0.0f;
+    uint64_t colorFrameCount = 0;
+    uint64_t depthFrameCount = 0;
+    uint64_t irFrameCount = 0;
+    uint64_t bodyIndexFrameCount = 0;
+
+    // Live hardware color camera telemetry (IColorCameraSettings + NuiSensorLib status)
+    bool  hwControlAvailable = false;
+    float hwExposureMs = 0.0f;
+    float hwFrameIntervalMs = 0.0f;
+    float hwGain = 0.0f;
+    float hwGamma = 0.0f;
+};
+
+class KinectCapture
+{
+public:
+    static constexpr uint32_t kColorWidth  = 1920;
+    static constexpr uint32_t kColorHeight = 1080;
+    static constexpr uint32_t kDepthWidth  = 512;
+    static constexpr uint32_t kDepthHeight = 424;
+
+    KinectCapture();
+    ~KinectCapture();
+
+    bool Connect();
+    void Disconnect();
+    bool IsConnected() const { return m_connected.load(); }
+
+    void SetOutputResolution(OutputResolution res);
+    void SetNeedDepthMap(bool needed);
+    void SetNeedColorMap(bool needed);
+    void SetCameraControlSettings(const CameraControlSettings& cfg);
+    void RequestReapplyCameraSettings();
+
+    // O(1) swap of only streams whose sequence number increased relative to `snap`
+    void AcquireSnapshot(KinectFrameSnapshot& snap);
+
+    std::string GetStatusText() const;
+
+private:
+    void DepthWorkerLoop(void* depthReaderPtr, void* irReaderPtr, void* bodyIndexReaderPtr, void* bodyReaderPtr, void* mapperPtr, void* sensorPtr);
+    void ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId);
+    void ReleaseSensor();
+
+    std::atomic<bool> m_running{false};
+    std::atomic<bool> m_connected{false};
+    std::atomic<int>  m_targetResolution{static_cast<int>(OutputResolution::HD_1920x1080)};
+    std::atomic<bool> m_needDepthMap{true};
+    std::atomic<bool> m_needColorMap{true};
+    std::atomic<uint64_t> m_camSettingsVersion{1};
+
+    std::thread m_depthThread;
+    std::thread m_colorThread;
+
+    // Raw COM pointers owned between Connect() and Disconnect() (released after both threads join)
+    void* m_sensor = nullptr;
+    void* m_mapper = nullptr;
+    void* m_depthReader = nullptr;
+    void* m_colorReader = nullptr;
+    void* m_irReader = nullptr;
+    void* m_bodyIndexReader = nullptr;
+    void* m_bodyReader = nullptr;
+
+    mutable std::mutex m_statusMutex;
+    std::string m_statusText = "Disconnected";
+
+    // Dedicated Color mutex + buffers (zero contention with Depth/Mapping)
+    mutable std::mutex m_colorMutex;
+    CameraControlSettings m_camSettings{};
+    uint64_t m_colorSeq = 0;
+    std::vector<uint8_t> m_colorBgra;
+    float    m_colorFps = 0.0f;
+    uint64_t m_colorFrameCount = 0;
+    bool     m_hwControlAvailable = false;
+    float    m_hwExposureMs = 0.0f;
+    float    m_hwFrameIntervalMs = 0.0f;
+    float    m_hwGain = 0.0f;
+    float    m_hwGamma = 0.0f;
+
+    // Dedicated Depth/IR/Body/Mapping mutex + buffers
+    mutable std::mutex m_depthMutex;
+    uint64_t m_depthSeq = 0;
+    uint64_t m_irSeq = 0;
+    uint64_t m_bodyIndexSeq = 0;
+    uint64_t m_depthMapSeq = 0;
+    uint64_t m_colorMapSeq = 0;
+    std::vector<uint16_t> m_depthMm;
+    std::vector<uint16_t> m_irData;
+    std::vector<uint8_t>  m_bodyIndex;
+    std::vector<float>    m_depthMapRG32;
+    std::vector<float>    m_colorMapRG32;
+    int      m_trackedBodies = 0;
+    bool     m_isAvailable = false;
+    float    m_depthFps = 0.0f;
+    uint64_t m_depthFrameCount = 0;
+    uint64_t m_irFrameCount = 0;
+    uint64_t m_bodyIndexFrameCount = 0;
+};
