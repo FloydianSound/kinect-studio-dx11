@@ -77,6 +77,29 @@ enum class SensorsPackMode : int
     Depth16HiLoIrMask = 1  // R=Depth16 Hi byte, G=Depth16 Lo byte, B=Active IR, A=Body Mask
 };
 
+enum class NdiFeedSource : int
+{
+    OutputLayer = 0,
+    Color       = 1,
+    Depth       = 2,
+    ActiveIr    = 3
+};
+
+enum class BackgroundEffect : int
+{
+    RemoveBg       = 0, // Transparent RGBA (default)
+    BlurBackground = 1, // Blurred live RGB background (opaque)
+    SolidColor     = 2  // Solid RGB backdrop color (opaque)
+};
+
+enum class VisibilityBrushMode : int
+{
+    Off   = 0,
+    Keep  = 1,
+    Hide  = 2,
+    Erase = 3
+};
+
 struct AppSettings
 {
     // Sensor
@@ -105,6 +128,10 @@ struct AppSettings
     bool spoutMaskEnabled      = false; // kinect_v2_mask
     bool spoutSensorsEnabled   = false; // kinect_v2_sensors
     bool spoutHybridEnabled    = false; // kinect_v2_hybrid
+
+    // NDI 6 Output
+    bool          ndiEnabled    = false;
+    NdiFeedSource ndiFeedSource = NdiFeedSource::OutputLayer;
 
     // Multi-feed formatting
     DepthFeedStyle  depthFeedStyle        = DepthFeedStyle::GrayscaleNearWhite;
@@ -171,10 +198,23 @@ struct AppSettings
     float gain = 1.0f;
     float irPreviewGain = 4.0f;
 
+    // Background Effects (applied to Output RGBA layer)
+    BackgroundEffect bgEffect = BackgroundEffect::RemoveBg;
+    int   bgBlurPasses = 4;
+    float bgSolidColor[3] = { 0.0f, 0.694f, 0.251f }; // #00B140 chroma green
+
+    // Static Paintable Visibility Mask (512x424 sensor space, persisted to visibility_mask.bin)
+    bool                visMaskEnabled = true;
+    bool                showVisMaskOverlay = true;
+    VisibilityBrushMode visBrushMode = VisibilityBrushMode::Off;
+    float               visBrushRadius = 18.0f;
+
     // UI
     StudioViewMode viewMode = StudioViewMode::Grid2x2;
     int  heroFeedIndex = 0; // 0..8 across all 9 feeds
     bool showCheckerboard = true;
+    bool showSkeletonOverlay = true;
+    bool showPixelProbe = true;
 
     void ClampDepthRangeToMode();
     float MinAllowedDepthMm() const { return extendedDepthRange ? 350.0f : 500.0f; }
@@ -183,5 +223,6 @@ struct AppSettings
 
 std::filesystem::path GetExecutableDir();
 std::filesystem::path GetSettingsPath();
+std::filesystem::path GetVisibilityMaskPath();
 bool LoadSettings(AppSettings& outSettings);
 bool SaveSettings(const AppSettings& settings);

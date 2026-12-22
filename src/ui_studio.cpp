@@ -4,10 +4,241 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace
 {
+    void ComputeCustomUvTransform(
+        const AppSettings& settings,
+        uint32_t outW,
+        uint32_t outH,
+        float& scaleX,
+        float& scaleY,
+        float& offX,
+        float& offY)
+    {
+        scaleX = 1.0f;
+        scaleY = 1.0f;
+        offX = 0.0f;
+        offY = 0.0f;
+        if (settings.outputResolution != OutputResolution::Custom ||
+            settings.customScaleMode == CustomScaleMode::Stretch ||
+            outW == 0 || outH == 0)
+            return;
+
+        const float srcAspect = static_cast<float>(KinectCapture::kColorWidth) / static_cast<float>(KinectCapture::kColorHeight);
+        const float dstAspect = static_cast<float>(outW) / static_cast<float>(outH);
+        if (settings.customScaleMode == CustomScaleMode::Crop)
+        {
+            if (dstAspect < srcAspect)
+            {
+                scaleX = dstAspect / srcAspect;
+                offX = std::clamp(settings.customCropOffsetX, -1.0f, 1.0f) * 0.5f * (1.0f - scaleX);
+            }
+            else if (dstAspect > srcAspect)
+            {
+                scaleY = srcAspect / dstAspect;
+                offY = std::clamp(settings.customCropOffsetY, -1.0f, 1.0f) * 0.5f * (1.0f - scaleY);
+            }
+        }
+        else // Fit
+        {
+            if (dstAspect < srcAspect)
+                scaleY = srcAspect / dstAspect;
+            else
+                scaleX = dstAspect / srcAspect;
+        }
+    }
+
+    bool MapTileUvToSensorPixel(
+        TileCoordSpace space,
+        float u,
+        float v,
+        const AppSettings& settings,
+        uint32_t outW,
+        uint32_t outH,
+        const KinectFrameSnapshot& snap,
+        float& outDx,
+        float& outDy)
+    {
+        if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f)
+            return false;
+
+        if (space == TileCoordSpace::DepthNative ||
+            (space == TileCoordSpace::Processed && !settings.UsesDepthMapping()))
+        {
+            outDx = std::clamp(u * static_cast<float>(KinectCapture::kDepthWidth), 0.0f, static_cast<float>(KinectCapture::kDepthWidth - 1));
+            outDy = std::clamp(v * static_cast<float>(KinectCapture::kDepthHeight), 0.0f, static_cast<float>(KinectCapture::kDepthHeight - 1));
+            return true;
+        }
+
+        float cu = u;
+        float cv = v;
+        if (space == TileCoordSpace::Processed)
+        {
+            float sx, sy, ox, oy;
+            ComputeCustomUvTransform(settings, outW, outH, sx, sy, ox, oy);
+            cu = (u - 0.5f) * sx + 0.5f + ox;
+            cv = (v - 0.5f) * sy + 0.5f + oy;
+            if (cu < 0.0f || cu > 1.0f || cv < 0.0f || cv > 1.0f)
+                return false;
+        }
+
+        constexpr uint32_t CW = KinectCapture::kColorWidth;
+        constexpr uint32_t CH = KinectCapture::kColorHeight;
+        if (snap.depthMapRG32.size() != static_cast<size_t>(CW) * CH * 2)
+            return false;
+
+        const uint32_t cx = std::min(CW - 1, static_cast<uint32_t>(cu * static_cast<float>(CW)));
+        const uint32_t cy = std::min(CH - 1, static_cast<uint32_t>(cv * static_cast<float>(CH)));
+        const size_t idx = (static_cast<size_t>(cy) * CW + cx) * 2;
+        const float dx = snap.depthMapRG32[idx];
+        const float dy = snap.depthMapRG32[idx + 1];
+        if (!std::isfinite(dx) || !std::isfinite(dy) ||
+            dx < 0.0f || dy < 0.0f ||
+            dx >= static_cast<float>(KinectCapture::kDepthWidth) ||
+            dy >= static_cast<float>(KinectCapture::kDepthHeight))
+            return false;
+
+        outDx = dx;
+        outDy = dy;
+        return true;
+    }
+
+    // Kinect Studio 2.0-style 24-bone skeleton topology (JointType 0..24)
+    constexpr int kBonePairs[][2] = {
+        // Torso
+        { 3, 2 }, { 2, 20 }, { 20, 1 }, { 1, 0 },
+        { 20, 4 }, { 20, 8 }, { 0, 12 }, { 0, 16 },
+        // Left arm
+        { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 21 }, { 6, 22 },
+        // Right arm
+        { 8, 9 }, { 9, 10 }, { 10, 11 }, { 11, 23 }, { 10, 24 },
+        // Left leg
+        { 12, 13 }, { 13, 14 }, { 14, 15 },
+        // Right leg
+        { 16, 17 }, { 17, 18 }, { 18, 19 }
+    };
+
+    const ImU32 kBodyColors[6] = {
+        IM_COL32(60, 235, 190, 255),
+        IM_COL32(255, 185, 65, 255),
+        IM_COL32(115, 180, 255, 255),
+        IM_COL32(255, 110, 170, 255),
+        IM_COL32(180, 245, 90, 255),
+        IM_COL32(205, 140, 255, 255)
+    };
+
+    void DrawSkeletonOverlay(
+        ImDrawList* dl,
+        const ImVec2& imgMin,
+        const ImVec2& imgMax,
+        TileCoordSpace space,
+        const AppSettings& settings,
+        uint32_t outW,
+        uint32_t outH,
+        const KinectFrameSnapshot& snap,
+        float dpiScale)
+    {
+        if (snap.trackedBodies <= 0)
+            return;
+
+        const float w = imgMax.x - imgMin.x;
+        const float h = imgMax.y - imgMin.y;
+        const bool useDepthSpace = (space == TileCoordSpace::DepthNative) ||
+                                   (space == TileCoordSpace::Processed && !settings.UsesDepthMapping());
+
+        float sx = 1.0f, sy = 1.0f, ox = 0.0f, oy = 0.0f;
+        if (space == TileCoordSpace::Processed && settings.UsesDepthMapping())
+            ComputeCustomUvTransform(settings, outW, outH, sx, sy, ox, oy);
+
+        auto projectJoint = [&](const JointPoint& jp, ImVec2& outPt) -> bool {
+            if (jp.trackingState == 0)
+                return false;
+            float u = -1.0f, v = -1.0f;
+            if (useDepthSpace)
+            {
+                if (jp.depthX < 0.0f || jp.depthY < 0.0f)
+                    return false;
+                u = jp.depthX / static_cast<float>(KinectCapture::kDepthWidth);
+                v = jp.depthY / static_cast<float>(KinectCapture::kDepthHeight);
+            }
+            else
+            {
+                if (jp.colorX < 0.0f || jp.colorY < 0.0f)
+                    return false;
+                float cu = jp.colorX / static_cast<float>(KinectCapture::kColorWidth);
+                float cv = jp.colorY / static_cast<float>(KinectCapture::kColorHeight);
+                if (space == TileCoordSpace::Processed)
+                {
+                    u = (cu - 0.5f - ox) / sx + 0.5f;
+                    v = (cv - 0.5f - oy) / sy + 0.5f;
+                }
+                else
+                {
+                    u = cu;
+                    v = cv;
+                }
+            }
+            outPt = ImVec2(imgMin.x + u * w, imgMin.y + v * h);
+            return true;
+        };
+
+        dl->PushClipRect(imgMin, imgMax, true);
+
+        for (int b = 0; b < 6; ++b)
+        {
+            const TrackedBodyData& body = snap.bodies[b];
+            if (!body.tracked)
+                continue;
+
+            const ImU32 baseCol = kBodyColors[b % 6];
+            const ImU32 inferredCol = (baseCol & 0x00FFFFFFu) | (115u << 24);
+
+            ImVec2 pts[TrackedBodyData::kJointCount]{};
+            bool valid[TrackedBodyData::kJointCount]{};
+            for (int j = 0; j < TrackedBodyData::kJointCount; ++j)
+                valid[j] = projectJoint(body.joints[j], pts[j]);
+
+            // Bones
+            for (const auto& pair : kBonePairs)
+            {
+                const int a = pair[0];
+                const int c = pair[1];
+                if (!valid[a] || !valid[c])
+                    continue;
+                const bool bothTracked = (body.joints[a].trackingState == 2 && body.joints[c].trackingState == 2);
+                dl->AddLine(pts[a], pts[c], bothTracked ? baseCol : inferredCol, (bothTracked ? 2.5f : 1.2f) * dpiScale);
+            }
+
+            // Joints
+            for (int j = 0; j < TrackedBodyData::kJointCount; ++j)
+            {
+                if (!valid[j])
+                    continue;
+                const bool tracked = (body.joints[j].trackingState == 2);
+                const float r = (j == 3 ? 4.5f : (tracked ? 3.2f : 2.2f)) * dpiScale;
+                dl->AddCircleFilled(pts[j], r, tracked ? baseCol : inferredCol);
+                dl->AddCircle(pts[j], r, IM_COL32(10, 12, 16, 200), 12, 1.0f);
+            }
+
+            // Hand state rings (JointType_HandLeft=7, JointType_HandRight=11)
+            auto drawHand = [&](int jointIdx, uint8_t state) {
+                if (!valid[jointIdx]) return;
+                ImU32 col = 0;
+                if (state == 2) col = IM_COL32(60, 235, 110, 220);      // Open
+                else if (state == 3) col = IM_COL32(245, 75, 75, 220);  // Closed
+                else if (state == 4) col = IM_COL32(65, 185, 255, 220); // Lasso
+                if (col != 0)
+                    dl->AddCircle(pts[jointIdx], 9.0f * dpiScale, col, 16, 2.0f * dpiScale);
+            };
+            drawHand(7, body.leftHandState);
+            drawHand(11, body.rightHandState);
+        }
+
+        dl->PopClipRect();
+    }
     void DrawCheckerboard(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float cellSize)
     {
         const ImU32 c0 = IM_COL32(34, 37, 42, 255);
@@ -198,13 +429,20 @@ void StudioUI::DrawFeedTile(
     ID3D11ShaderResourceView* srv,
     uint32_t texW,
     uint32_t texH,
+    TileCoordSpace coordSpace,
     const ImVec2& tileSize,
     bool drawCheckerboard,
     bool spoutLive,
+    AppSettings& settings,
+    GpuPipeline& gpu,
+    const KinectCapture& kinect,
+    const KinectFrameSnapshot& snapshot,
     bool& outDoubleClicked,
+    bool& outPaintedStrokeFinished,
     float dpiScale)
 {
     outDoubleClicked = false;
+    outPaintedStrokeFinished = false;
     ImGui::BeginChild(id, tileSize, ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -229,10 +467,103 @@ void StudioUI::DrawFeedTile(
             ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f));
     }
 
+    if (settings.showSkeletonOverlay)
+        DrawSkeletonOverlay(dl, imgMin, imgMax, coordSpace, settings, gpu.GetOutputWidth(), gpu.GetOutputHeight(), snapshot, dpiScale);
+
     ImGui::SetCursorScreenPos(imgMin);
     ImGui::InvisibleButton("##tilehit", fitted);
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+    const bool hovered = ImGui::IsItemHovered();
+    const bool paintingActive = (settings.visBrushMode != VisibilityBrushMode::Off);
+
+    if (hovered && !paintingActive && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
         outDoubleClicked = true;
+
+    if (hovered)
+    {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        const float u = std::clamp((mp.x - imgMin.x) / std::max(1.0f, fitted.x), 0.0f, 1.0f);
+        const float v = std::clamp((mp.y - imgMin.y) / std::max(1.0f, fitted.y), 0.0f, 1.0f);
+
+        float dx = 0.0f, dy = 0.0f;
+        const bool mapped = MapTileUvToSensorPixel(coordSpace, u, v, settings, gpu.GetOutputWidth(), gpu.GetOutputHeight(), snapshot, dx, dy);
+
+        // Visibility Mask painting
+        if (paintingActive)
+        {
+            ImU32 brushCol = IM_COL32(230, 235, 240, 220);
+            if (settings.visBrushMode == VisibilityBrushMode::Keep) brushCol = IM_COL32(60, 235, 130, 230);
+            else if (settings.visBrushMode == VisibilityBrushMode::Hide) brushCol = IM_COL32(245, 75, 75, 230);
+
+            const float visRadiusPx = std::max(4.0f, settings.visBrushRadius * (fitted.x / static_cast<float>(KinectCapture::kDepthWidth)));
+            dl->PushClipRect(imgMin, imgMax, true);
+            dl->AddCircle(mp, visRadiusPx, brushCol, 28, 1.8f * dpiScale);
+            dl->PopClipRect();
+
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && mapped)
+            {
+                gpu.PaintVisibilityMask(dx, dy, settings.visBrushRadius, settings.visBrushMode);
+                m_wasPainting = true;
+            }
+        }
+
+        // Live Pixel Probe HUD
+        if (settings.showPixelProbe)
+        {
+            dl->PushClipRect(imgMin, imgMax, true);
+            const float cr = 6.0f * dpiScale;
+            dl->AddLine(ImVec2(mp.x - cr, mp.y), ImVec2(mp.x + cr, mp.y), IM_COL32(255, 230, 90, 200), 1.0f);
+            dl->AddLine(ImVec2(mp.x, mp.y - cr), ImVec2(mp.x, mp.y + cr), IM_COL32(255, 230, 90, 200), 1.0f);
+            dl->PopClipRect();
+
+            char probeBuf[160];
+            if (mapped)
+            {
+                const uint32_t ix = std::min(KinectCapture::kDepthWidth - 1, static_cast<uint32_t>(dx));
+                const uint32_t iy = std::min(KinectCapture::kDepthHeight - 1, static_cast<uint32_t>(dy));
+                const size_t idx = static_cast<size_t>(iy) * KinectCapture::kDepthWidth + ix;
+                const uint16_t dMm = (idx < snapshot.depthMm.size()) ? snapshot.depthMm[idx] : 0;
+                const uint16_t irVal = (idx < snapshot.irData.size()) ? snapshot.irData[idx] : 0;
+                const uint8_t bi = (idx < snapshot.bodyIndex.size()) ? snapshot.bodyIndex[idx] : 255;
+
+                float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                const bool hasXyz = kinect.MapDepthPointToCamera(dx, dy, dMm, cx, cy, cz);
+
+                char bodyStr[16];
+                if (bi < 6) std::snprintf(bodyStr, sizeof(bodyStr), "Body %u", static_cast<unsigned>(bi));
+                else std::snprintf(bodyStr, sizeof(bodyStr), "Body --");
+
+                if (hasXyz)
+                {
+                    std::snprintf(probeBuf, sizeof(probeBuf),
+                        "Depth %u mm | XYZ (%+.2f, %+.2f, %.2f) m | IR %u | %s",
+                        static_cast<unsigned>(dMm), cx, cy, cz, static_cast<unsigned>(irVal), bodyStr);
+                }
+                else
+                {
+                    std::snprintf(probeBuf, sizeof(probeBuf),
+                        "Depth -- | IR %u | %s", static_cast<unsigned>(irVal), bodyStr);
+                }
+            }
+            else
+            {
+                std::snprintf(probeBuf, sizeof(probeBuf), "Probe: no depth mapping at cursor");
+            }
+
+            const ImVec2 pSz = ImGui::CalcTextSize(probeBuf);
+            const ImVec2 pPad(6.0f * dpiScale, 2.5f * dpiScale);
+            const ImVec2 pMin(cursorStart.x + 2.0f * dpiScale, cursorStart.y + avail.y - pSz.y - pPad.y * 2.0f - 2.0f * dpiScale);
+            const ImVec2 pMax(pMin.x + pSz.x + pPad.x * 2.0f, pMin.y + pSz.y + pPad.y * 2.0f);
+            dl->AddRectFilled(pMin, pMax, IM_COL32(10, 14, 20, 220), 4.0f * dpiScale);
+            dl->AddRect(pMin, pMax, IM_COL32(245, 200, 80, 150), 4.0f * dpiScale);
+            dl->AddText(ImVec2(pMin.x + pPad.x, pMin.y + pPad.y), IM_COL32(250, 240, 205, 255), probeBuf);
+        }
+    }
+
+    if (m_wasPainting && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+    {
+        m_wasPainting = false;
+        outPaintedStrokeFinished = true;
+    }
 
     char badge[96];
     std::snprintf(badge, sizeof(badge), "%s  %ux%u", title, texW, texH);
@@ -257,7 +588,9 @@ void StudioUI::DrawFeedTile(
 
 StudioActions StudioUI::Render(
     AppSettings& settings,
-    const GpuPipeline& gpu,
+    GpuPipeline& gpu,
+    const KinectCapture& kinect,
+    const KinectFrameSnapshot& snapshot,
     const StudioTelemetry& tel,
     float dpiScale)
 {
@@ -285,12 +618,13 @@ StudioActions StudioUI::Render(
             for (const auto& st : tel.spoutStatus)
                 if (st.active) ++activeSpoutCount;
 
-            char telBuf[240];
+            char telBuf[260];
             std::snprintf(
                 telBuf, sizeof(telBuf),
-                "UI %.0f | Color %.1f | Depth %.1f | Bodies %d | Spout %d | RAM %.0f MB | D3D Err %u",
+                "UI %.0f | Color %.1f | Depth %.1f | Bodies %d | Spout %d | NDI %s | RAM %.0f MB | D3D Err %u",
                 tel.renderFps, tel.colorFps, tel.depthFps,
                 tel.trackedBodies, activeSpoutCount,
+                tel.ndiStatus.active ? "ON" : "OFF",
                 tel.workingSetMb, tel.d3d11Errors);
             const float rightStart = ImGui::GetWindowWidth() - ImGui::CalcTextSize(telBuf).x - 20.0f * dpiScale;
             if (rightStart > ImGui::GetCursorPosX() + 16.0f * dpiScale)
@@ -445,6 +779,38 @@ StudioActions StudioUI::Render(
                         DrawSpoutRow("kinect_v2_ir",    &settings.spoutIrEnabled,    tel.spoutStatus[static_cast<int>(SpoutFeedId::Ir)]);
                         DrawSpoutRow("kinect_v2_depth", &settings.spoutDepthEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Depth)]);
                         ImGui::TreePop();
+                    }
+                }
+
+                // NDI 6 Output
+                if (ImGui::CollapsingHeader("NDI 6 Output (KinectV2-Studio)", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    if (!tel.ndiStatus.runtimeLoaded)
+                    {
+                        ImGui::TextColored(ImVec4(0.95f, 0.50f, 0.35f, 1.0f), "NDI 6 Runtime unavailable (%s)",
+                            tel.ndiStatus.errorText.empty() ? "DLL not found" : tel.ndiStatus.errorText.c_str());
+                    }
+                    else
+                    {
+                        ImGui::Checkbox("Enable NDI 6", &settings.ndiEnabled);
+                        ImGui::SameLine();
+                        if (tel.ndiStatus.active)
+                        {
+                            ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.50f, 1.0f), "LIVE %ux%u (%d rx)",
+                                tel.ndiStatus.width, tel.ndiStatus.height, tel.ndiStatus.connections);
+                        }
+                        else
+                        {
+                            ImGui::TextDisabled("OFF");
+                        }
+
+                        const char* ndiFeeds[] = { "Output Layer", "Color (1080p)", "Depth (512x424)", "Active IR (512x424)" };
+                        int ndiIdx = static_cast<int>(settings.ndiFeedSource);
+                        if (ImGui::Combo("NDI Feed", &ndiIdx, ndiFeeds, IM_ARRAYSIZE(ndiFeeds)))
+                            settings.ndiFeedSource = static_cast<NdiFeedSource>(ndiIdx);
+
+                        if (!tel.ndiStatus.version.empty())
+                            ImGui::TextDisabled("%s", tel.ndiStatus.version.c_str());
                     }
                 }
 
@@ -615,10 +981,51 @@ StudioActions StudioUI::Render(
                     ImGui::EndDisabled();
 
                     ImGui::Checkbox("Premultiply Alpha", &settings.premultiplyAlpha);
+
+                    ImGui::Separator();
+                    const char* bgEffects[] = { "Remove BG (RGBA)", "Blur Background", "Solid Color Backdrop" };
+                    int bgIdx = static_cast<int>(settings.bgEffect);
+                    if (ImGui::Combo("BG Effect", &bgIdx, bgEffects, IM_ARRAYSIZE(bgEffects)))
+                        settings.bgEffect = static_cast<BackgroundEffect>(bgIdx);
+
+                    if (settings.bgEffect == BackgroundEffect::BlurBackground)
+                        ImGui::SliderInt("BG Blur Passes", &settings.bgBlurPasses, 1, 8, "%d passes");
+                    else if (settings.bgEffect == BackgroundEffect::SolidColor)
+                        ImGui::ColorEdit3("Backdrop Color", settings.bgSolidColor);
+
                     ImGui::Separator();
                     ImGui::SliderFloat("GPU Exposure (EV)", &settings.exposureEv, -3.0f, 3.0f, "%+.2f EV");
                     ImGui::SliderFloat("GPU Gain", &settings.gain, 0.2f, 3.0f, "%.2f");
                     ImGui::SliderFloat("IR Preview Gain", &settings.irPreviewGain, 0.5f, 16.0f, "%.1fx");
+                }
+
+                // Static Paintable Visibility Mask
+                if (ImGui::CollapsingHeader("Visibility Mask (Paintable)"))
+                {
+                    ImGui::Checkbox("Enable Static Mask", &settings.visMaskEnabled);
+                    ImGui::TextUnformatted("Brush:");
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Off##vm", settings.visBrushMode == VisibilityBrushMode::Off))
+                        settings.visBrushMode = VisibilityBrushMode::Off;
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Keep", settings.visBrushMode == VisibilityBrushMode::Keep))
+                        settings.visBrushMode = VisibilityBrushMode::Keep;
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Hide", settings.visBrushMode == VisibilityBrushMode::Hide))
+                        settings.visBrushMode = VisibilityBrushMode::Hide;
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Erase", settings.visBrushMode == VisibilityBrushMode::Erase))
+                        settings.visBrushMode = VisibilityBrushMode::Erase;
+
+                    ImGui::SliderFloat("Brush Radius", &settings.visBrushRadius, 2.0f, 60.0f, "%.0f px");
+                    if (settings.visBrushMode != VisibilityBrushMode::Off)
+                        ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "Left-drag on any viewport tile to paint");
+
+                    if (ImGui::Button("Clear Mask", ImVec2(120.0f * dpiScale, 0)))
+                        actions.requestClearVisMask = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Save Mask", ImVec2(120.0f * dpiScale, 0)))
+                        actions.requestSaveVisMask = true;
                 }
 
                 ImGui::Spacing();
@@ -659,28 +1066,34 @@ StudioActions StudioUI::Render(
 
                 ImGui::SameLine();
                 ImGui::Checkbox("Alpha Checkerboard", &settings.showCheckerboard);
+                ImGui::SameLine();
+                ImGui::Checkbox("2D Skeleton", &settings.showSkeletonOverlay);
+                ImGui::SameLine();
+                ImGui::Checkbox("Pixel Probe", &settings.showPixelProbe);
 
                 const ImVec2 gridAvail = ImGui::GetContentRegionAvail();
-                struct FeedDesc { const char* id; const char* title; ID3D11ShaderResourceView* srv; uint32_t w; uint32_t h; bool checker; bool live; };
+                struct FeedDesc { const char* id; const char* title; ID3D11ShaderResourceView* srv; uint32_t w; uint32_t h; TileCoordSpace space; bool checker; bool live; };
                 auto isLive = [&](SpoutFeedId id) { return tel.spoutStatus[static_cast<int>(id)].active; };
 
                 FeedDesc feeds[9] = {
-                    { "##tile0", "Output RGBA",     gpu.GetOutputRgbaSRV(), gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       settings.showCheckerboard,                         isLive(SpoutFeedId::Rgba) },
-                    { "##tile1", "IR + Alpha",      gpu.GetIrRgbaSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       settings.showCheckerboard,                         isLive(SpoutFeedId::IrRgba) },
-                    { "##tile2", "Depth + Alpha",   gpu.GetDepthRgbaSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       settings.showCheckerboard,                         isLive(SpoutFeedId::DepthRgba) },
-                    { "##tile3", "Color (Raw)",     gpu.GetColorSRV(),      KinectCapture::kColorWidth, KinectCapture::kColorHeight, false,                                             isLive(SpoutFeedId::Color) },
-                    { "##tile4", "Active IR (Raw)", gpu.GetIrRawSRV(),      KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, false,                                             isLive(SpoutFeedId::Ir) },
-                    { "##tile5", "Depth (Raw)",     gpu.GetDepthVisSRV(),   KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, false,                                             isLive(SpoutFeedId::Depth) },
-                    { "##tile6", "Mask Matte",      gpu.GetMaskMatteSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       false,                                             isLive(SpoutFeedId::Mask) },
-                    { "##tile7", "Packed Sensors",  gpu.GetSensorsSRV(),    gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       false,                                             isLive(SpoutFeedId::Sensors) },
-                    { "##tile8", "Hybrid IR+RGB",   gpu.GetHybridSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       settings.showCheckerboard && settings.hybridApplyMask, isLive(SpoutFeedId::Hybrid) },
+                    { "##tile0", "Output RGBA",     gpu.GetOutputRgbaSRV(), gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard && settings.bgEffect == BackgroundEffect::RemoveBg, isLive(SpoutFeedId::Rgba) },
+                    { "##tile1", "IR + Alpha",      gpu.GetIrRgbaSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::IrRgba) },
+                    { "##tile2", "Depth + Alpha",   gpu.GetDepthRgbaSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::DepthRgba) },
+                    { "##tile3", "Color (Raw)",     gpu.GetColorSRV(),      KinectCapture::kColorWidth, KinectCapture::kColorHeight, TileCoordSpace::ColorRaw,    false,                                             isLive(SpoutFeedId::Color) },
+                    { "##tile4", "Active IR (Raw)", gpu.GetIrRawSRV(),      KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Ir) },
+                    { "##tile5", "Depth (Raw)",     gpu.GetDepthVisSRV(),   KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Depth) },
+                    { "##tile6", "Mask Matte",      gpu.GetMaskMatteSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   false,                                             isLive(SpoutFeedId::Mask) },
+                    { "##tile7", "Packed Sensors",  gpu.GetSensorsSRV(),    gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   false,                                             isLive(SpoutFeedId::Sensors) },
+                    { "##tile8", "Hybrid IR+RGB",   gpu.GetHybridSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard && settings.hybridApplyMask, isLive(SpoutFeedId::Hybrid) },
                 };
 
                 if (settings.viewMode == StudioViewMode::SingleHero)
                 {
                     int idx = std::clamp(settings.heroFeedIndex, 0, 8);
-                    bool dbl = false;
-                    DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, gridAvail, feeds[idx].checker, feeds[idx].live, dbl, dpiScale);
+                    bool dbl = false, strokeDone = false;
+                    DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, gridAvail, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
+                    if (strokeDone)
+                        actions.requestSaveVisMask = true;
                     if (dbl)
                         settings.viewMode = StudioViewMode::Grid2x2;
                 }
@@ -698,8 +1111,10 @@ StudioActions StudioUI::Render(
                         {
                             int idx = r * 3 + c;
                             if (c > 0) ImGui::SameLine();
-                            bool dbl = false;
-                            DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, cellSize, feeds[idx].checker, feeds[idx].live, dbl, dpiScale);
+                            bool dbl = false, strokeDone = false;
+                            DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, cellSize, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
+                            if (strokeDone)
+                                actions.requestSaveVisMask = true;
                             if (dbl)
                             {
                                 settings.heroFeedIndex = idx;
@@ -724,8 +1139,10 @@ StudioActions StudioUI::Render(
                         {
                             int idx = order[r * 2 + c];
                             if (c == 1) ImGui::SameLine();
-                            bool dbl = false;
-                            DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, cellSize, feeds[idx].checker, feeds[idx].live, dbl, dpiScale);
+                            bool dbl = false, strokeDone = false;
+                            DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, cellSize, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
+                            if (strokeDone)
+                                actions.requestSaveVisMask = true;
                             if (dbl)
                             {
                                 settings.heroFeedIndex = idx;

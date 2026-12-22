@@ -47,6 +47,11 @@ std::filesystem::path GetSettingsPath()
     return GetExecutableDir() / L"settings.json";
 }
 
+std::filesystem::path GetVisibilityMaskPath()
+{
+    return GetExecutableDir() / L"visibility_mask.bin";
+}
+
 bool LoadSettings(AppSettings& s)
 {
     const auto path = GetSettingsPath();
@@ -78,6 +83,10 @@ bool LoadSettings(AppSettings& s)
         s.spoutMaskEnabled      = j.value("spoutMaskEnabled", s.spoutMaskEnabled);
         s.spoutSensorsEnabled   = j.value("spoutSensorsEnabled", s.spoutSensorsEnabled);
         s.spoutHybridEnabled    = j.value("spoutHybridEnabled", s.spoutHybridEnabled);
+
+        s.ndiEnabled = j.value("ndiEnabled", s.ndiEnabled);
+        int ndiSrc = std::clamp(j.value("ndiFeedSource", static_cast<int>(s.ndiFeedSource)), 0, 3);
+        s.ndiFeedSource = static_cast<NdiFeedSource>(ndiSrc);
 
         int depthStyle = std::clamp(j.value("depthFeedStyle", static_cast<int>(s.depthFeedStyle)), 0, 2);
         s.depthFeedStyle = static_cast<DepthFeedStyle>(depthStyle);
@@ -128,6 +137,19 @@ bool LoadSettings(AppSettings& s)
         s.gain = std::clamp(j.value("gain", s.gain), 0.2f, 3.0f);
         s.irPreviewGain = std::clamp(j.value("irPreviewGain", s.irPreviewGain), 0.5f, 16.0f);
 
+        int bgEff = std::clamp(j.value("bgEffect", static_cast<int>(s.bgEffect)), 0, 2);
+        s.bgEffect = static_cast<BackgroundEffect>(bgEff);
+        s.bgBlurPasses = std::clamp(j.value("bgBlurPasses", s.bgBlurPasses), 1, 8);
+        if (j.contains("bgSolidColor") && j["bgSolidColor"].is_array() && j["bgSolidColor"].size() == 3)
+        {
+            for (int i = 0; i < 3; ++i)
+                s.bgSolidColor[i] = std::clamp(j["bgSolidColor"][i].get<float>(), 0.0f, 1.0f);
+        }
+
+        s.visMaskEnabled = j.value("visMaskEnabled", s.visMaskEnabled);
+        s.showVisMaskOverlay = j.value("showVisMaskOverlay", s.showVisMaskOverlay);
+        s.visBrushRadius = std::clamp(j.value("visBrushRadius", s.visBrushRadius), 2.0f, 60.0f);
+
         if (j.contains("viewMode"))
         {
             int vm = std::clamp(j.value("viewMode", static_cast<int>(s.viewMode)), 0, 2);
@@ -139,6 +161,8 @@ bool LoadSettings(AppSettings& s)
         }
         s.heroFeedIndex = std::clamp(j.value("heroFeedIndex", s.heroFeedIndex), 0, 8);
         s.showCheckerboard = j.value("showCheckerboard", s.showCheckerboard);
+        s.showSkeletonOverlay = j.value("showSkeletonOverlay", s.showSkeletonOverlay);
+        s.showPixelProbe = j.value("showPixelProbe", s.showPixelProbe);
 
         s.ClampDepthRangeToMode();
         return true;
@@ -168,6 +192,8 @@ bool SaveSettings(const AppSettings& s)
         {"spoutMaskEnabled", s.spoutMaskEnabled},
         {"spoutSensorsEnabled", s.spoutSensorsEnabled},
         {"spoutHybridEnabled", s.spoutHybridEnabled},
+        {"ndiEnabled", s.ndiEnabled},
+        {"ndiFeedSource", static_cast<int>(s.ndiFeedSource)},
         {"depthFeedStyle", static_cast<int>(s.depthFeedStyle)},
         {"sensorsPackMode", static_cast<int>(s.sensorsPackMode)},
         {"hybridIrBlend", s.hybridIrBlend},
@@ -208,9 +234,17 @@ bool SaveSettings(const AppSettings& s)
         {"exposureEv", s.exposureEv},
         {"gain", s.gain},
         {"irPreviewGain", s.irPreviewGain},
+        {"bgEffect", static_cast<int>(s.bgEffect)},
+        {"bgBlurPasses", s.bgBlurPasses},
+        {"bgSolidColor", {s.bgSolidColor[0], s.bgSolidColor[1], s.bgSolidColor[2]}},
+        {"visMaskEnabled", s.visMaskEnabled},
+        {"showVisMaskOverlay", s.showVisMaskOverlay},
+        {"visBrushRadius", s.visBrushRadius},
         {"viewMode", static_cast<int>(s.viewMode)},
         {"heroFeedIndex", s.heroFeedIndex},
-        {"showCheckerboard", s.showCheckerboard}
+        {"showCheckerboard", s.showCheckerboard},
+        {"showSkeletonOverlay", s.showSkeletonOverlay},
+        {"showPixelProbe", s.showPixelProbe}
     };
 
     try

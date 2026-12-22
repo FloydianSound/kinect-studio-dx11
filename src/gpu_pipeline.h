@@ -57,10 +57,20 @@ public:
     // Raw specialty feeds (always native hardware resolution)
     ID3D11Texture2D* GetColorTexture() const { return m_colorTex.Get(); }
     ID3D11Texture2D* GetIrRawTexture() const { return m_irRawTex.Get(); }
+    ID3D11Texture2D* GetDepthVisTexture() const { return m_depthVisTex.Get(); }
+    ID3D11Texture2D* GetDepthRaw8Texture() const { return m_depthRaw8Tex.Get(); }
     ID3D11Texture2D* GetDepthRawTexture(const AppSettings& s) const
     {
         return (s.depthFeedStyle == DepthFeedStyle::Raw16Bit) ? m_depthRaw16Tex.Get() : m_depthRaw8Tex.Get();
     }
+
+    // Paintable static Visibility Mask (512x424 R8G8_UNORM: R=keep/hide, G=weight)
+    void PaintVisibilityMask(float depthX, float depthY, float radiusPx, VisibilityBrushMode mode);
+    void ClearVisibilityMask();
+    bool LoadVisibilityMask(const std::filesystem::path& path);
+    bool SaveVisibilityMask(const std::filesystem::path& path) const;
+    bool HasVisibilityMaskStrokes() const { return m_visMaskHasStrokes; }
+    ID3D11ShaderResourceView* GetVisibilityMaskSRV() const { return m_visMaskSRV.Get(); }
 
     uint32_t GetOutputWidth() const { return m_outWidth; }
     uint32_t GetOutputHeight() const { return m_outHeight; }
@@ -89,6 +99,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psMaskChoke;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psGaussianBlur;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psRgbEdgeSnap;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psBgDownsample;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psBgBlur;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psComposite;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psPreviewDepth;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>  m_psIrRaw;
@@ -126,6 +138,13 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_colorMapTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_colorMapSRV;
+
+    // Static paintable visibility mask (512x424 R8G8_UNORM)
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_visMaskTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_visMaskSRV;
+    std::vector<uint8_t> m_visMaskCpu;
+    bool m_visMaskDirty = true;
+    bool m_visMaskHasStrokes = false;
 
     // Depth cleanup CS intermediate textures (512x424)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_temporalTex[2];
@@ -169,6 +188,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_maskPongTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_maskPongSRV;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_maskPongRTV;
+
+    // Half-res background blur ping-pong (for BackgroundEffect::BlurBackground)
+    uint32_t m_bgWidth = 0;
+    uint32_t m_bgHeight = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_bgPingTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_bgPingSRV;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_bgPingRTV;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_bgPongTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_bgPongSRV;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_bgPongRTV;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_outputRgbaTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_outputRgbaSRV;

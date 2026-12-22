@@ -5,6 +5,7 @@
 #include <Kinect.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 
 namespace
@@ -203,6 +204,7 @@ void KinectCapture::Disconnect()
         m_isAvailable = false;
         m_depthFps = 0.0f;
         m_trackedBodies = 0;
+        m_bodies = {};
     }
     {
         std::lock_guard<std::mutex> lock(m_colorMutex);
@@ -247,6 +249,34 @@ std::string KinectCapture::GetStatusText() const
 {
     std::lock_guard<std::mutex> lock(m_statusMutex);
     return m_statusText;
+}
+
+bool KinectCapture::MapDepthPointToCamera(float depthX, float depthY, uint16_t depthMm, float& outX, float& outY, float& outZ) const
+{
+    if (depthMm == 0)
+        return false;
+
+    if (m_connected.load() && m_mapper)
+    {
+        auto* mapper = static_cast<ICoordinateMapper*>(m_mapper);
+        DepthSpacePoint dp{ depthX, depthY };
+        CameraSpacePoint cp{};
+        if (SUCCEEDED(mapper->MapDepthPointToCameraSpace(dp, depthMm, &cp)) &&
+            std::isfinite(cp.X) && std::isfinite(cp.Y) && std::isfinite(cp.Z))
+        {
+            outX = cp.X;
+            outY = cp.Y;
+            outZ = cp.Z;
+            return true;
+        }
+    }
+
+    // Fallback: nominal Kinect v2 depth pinhole intrinsics
+    const float z = static_cast<float>(depthMm) * 0.001f;
+    outX = (depthX - 256.0f) * z / 365.456f;
+    outY = (212.0f - depthY) * z / 365.456f;
+    outZ = z;
+    return true;
 }
 
 void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
@@ -297,6 +327,7 @@ void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
         std::lock_guard<std::mutex> lock(m_depthMutex);
         snap.isAvailable = m_isAvailable;
         snap.trackedBodies = m_trackedBodies;
+        snap.bodies = m_bodies;
         snap.depthFps = m_depthFps;
         snap.depthFrameCount = m_depthFrameCount;
         snap.irFrameCount = m_irFrameCount;
@@ -515,6 +546,7 @@ void KinectCapture::DepthWorkerLoop(
         bool gotDepthMap = false;
         bool gotColorMap = false;
         int trackedBodies = -1;
+        std::array<TrackedBodyData, 6> localBodies{};
 
         // 1. Depth frame
         {
@@ -585,7 +617,7 @@ void KinectCapture::DepthWorkerLoop(
             }
         }
 
-        // 5. Body frame (count tracked bodies)
+        // 5. Body frame (6-body skeletons: 3D camera + mapped 2D depth/color joints + hand states)
         if (bodyReader)
         {
             IBodyFrame* frame = nullptr;
@@ -601,7 +633,50 @@ void KinectCapture::DepthWorkerLoop(
                         {
                             BOOLEAN tracked = FALSE;
                             if (SUCCEEDED(bodies[i]->get_IsTracked(&tracked)) && tracked)
+                            {
                                 ++count;
+                                TrackedBodyData& bd = localBodies[i];
+                                bd.tracked = true;
+                                UINT64 tid = 0;
+                                if (SUCCEEDED(bodies[i]->get_TrackingId(&tid)))
+                                    bd.trackingId = tid;
+                                HandState lh = HandState_Unknown, rh = HandState_Unknown;
+                                if (SUCCEEDED(bodies[i]->get_HandLeftState(&lh)))
+                                    bd.leftHandState = static_cast<uint8_t>(lh);
+                                if (SUCCEEDED(bodies[i]->get_HandRightState(&rh)))
+                                    bd.rightHandState = static_cast<uint8_t>(rh);
+
+                                Joint joints[JointType_Count]{};
+                                if (SUCCEEDED(bodies[i]->GetJoints(JointType_Count, joints)))
+                                {
+                                    for (int j = 0; j < JointType_Count; ++j)
+                                    {
+                                        JointPoint& jp = bd.joints[j];
+                                        jp.trackingState = static_cast<uint8_t>(joints[j].TrackingState);
+                                        jp.camX = joints[j].Position.X;
+                                        jp.camY = joints[j].Position.Y;
+                                        jp.camZ = joints[j].Position.Z;
+
+                                        if (joints[j].TrackingState != TrackingState_NotTracked)
+                                        {
+                                            DepthSpacePoint dp{};
+                                            if (SUCCEEDED(mapper->MapCameraPointToDepthSpace(joints[j].Position, &dp)) &&
+                                                std::isfinite(dp.X) && std::isfinite(dp.Y))
+                                            {
+                                                jp.depthX = dp.X;
+                                                jp.depthY = dp.Y;
+                                            }
+                                            ColorSpacePoint cp{};
+                                            if (SUCCEEDED(mapper->MapCameraPointToColorSpace(joints[j].Position, &cp)) &&
+                                                std::isfinite(cp.X) && std::isfinite(cp.Y))
+                                            {
+                                                jp.colorX = cp.X;
+                                                jp.colorY = cp.Y;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             SafeRelease(bodies[i]);
                         }
                     }
@@ -657,6 +732,7 @@ void KinectCapture::DepthWorkerLoop(
             if (trackedBodies >= 0)
             {
                 m_trackedBodies = trackedBodies;
+                m_bodies = localBodies;
             }
             if (updateFps)
             {

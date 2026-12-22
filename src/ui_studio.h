@@ -2,6 +2,7 @@
 
 #include "gpu_pipeline.h"
 #include "kinect_capture.h"
+#include "ndi_output.h"
 #include "settings.h"
 #include "spout_output.h"
 
@@ -22,6 +23,7 @@ struct StudioTelemetry
     bool     kinectConnected = false;
     bool     kinectAvailable = false;
     std::array<SpoutFeedStatus, SpoutOutput::kFeedCount> spoutStatus{};
+    NdiStatus ndiStatus{};
     bool     hwControlAvailable = false;
     float    hwExposureMs = 0.0f;
     float    hwFrameIntervalMs = 0.0f;
@@ -38,6 +40,15 @@ struct StudioActions
     bool resolutionChanged = false;
     bool cameraControlChanged = false;
     bool requestReapplyCamera = false;
+    bool requestClearVisMask = false;
+    bool requestSaveVisMask = false;
+};
+
+enum class TileCoordSpace : int
+{
+    Processed   = 0, // Output-resolution space (Color-mapped with Custom Crop/Fit/Offset, or 512x424 when Native)
+    ColorRaw    = 1, // Native 1920x1080 color space
+    DepthNative = 2  // Native 512x424 depth/IR space
 };
 
 class StudioUI
@@ -46,7 +57,9 @@ public:
     void ApplyTheme(float dpiScale);
     StudioActions Render(
         AppSettings& settings,
-        const GpuPipeline& gpu,
+        GpuPipeline& gpu,
+        const KinectCapture& kinect,
+        const KinectFrameSnapshot& snapshot,
         const StudioTelemetry& telemetry,
         float dpiScale);
 
@@ -66,10 +79,16 @@ private:
         ID3D11ShaderResourceView* srv,
         uint32_t texW,
         uint32_t texH,
+        TileCoordSpace coordSpace,
         const ImVec2& tileSize,
         bool drawCheckerboard,
         bool spoutLive,
+        AppSettings& settings,
+        GpuPipeline& gpu,
+        const KinectCapture& kinect,
+        const KinectFrameSnapshot& snapshot,
         bool& outDoubleClicked,
+        bool& outPaintedStrokeFinished,
         float dpiScale);
 
     int m_activeDualHandle = 0;
@@ -77,4 +96,5 @@ private:
     bool m_customDraftInit = false;
     int m_customDraftW = 1280;
     int m_customDraftH = 720;
+    bool m_wasPainting = false;
 };

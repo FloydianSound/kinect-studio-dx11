@@ -2,12 +2,35 @@
 
 #include "settings.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+struct JointPoint
+{
+    float   camX = 0.0f;
+    float   camY = 0.0f;
+    float   camZ = 0.0f;
+    float   depthX = -1.0f;
+    float   depthY = -1.0f;
+    float   colorX = -1.0f;
+    float   colorY = -1.0f;
+    uint8_t trackingState = 0; // 0=NotTracked, 1=Inferred, 2=Tracked
+};
+
+struct TrackedBodyData
+{
+    static constexpr int kJointCount = 25;
+    bool     tracked = false;
+    uint64_t trackingId = 0;
+    uint8_t  leftHandState = 0;  // 0=Unknown, 1=NotTracked, 2=Open, 3=Closed, 4=Lasso
+    uint8_t  rightHandState = 0;
+    std::array<JointPoint, kJointCount> joints{};
+};
 
 struct KinectFrameSnapshot
 {
@@ -33,6 +56,7 @@ struct KinectFrameSnapshot
     std::vector<float>    colorMapRG32; // 512 * 424 * 2   (Depth -> Color px)
 
     int      trackedBodies = 0;
+    std::array<TrackedBodyData, 6> bodies{};
     bool     isConnected = false;
     bool     isAvailable = false;
     float    colorFps = 0.0f;
@@ -73,6 +97,9 @@ public:
 
     // O(1) swap of only streams whose sequence number increased relative to `snap`
     void AcquireSnapshot(KinectFrameSnapshot& snap);
+
+    // Exact camera-space XYZ (meters) from a depth pixel (uses ICoordinateMapper with pinhole fallback)
+    bool MapDepthPointToCamera(float depthX, float depthY, uint16_t depthMm, float& outX, float& outY, float& outZ) const;
 
     std::string GetStatusText() const;
 
@@ -129,6 +156,7 @@ private:
     std::vector<float>    m_depthMapRG32;
     std::vector<float>    m_colorMapRG32;
     int      m_trackedBodies = 0;
+    std::array<TrackedBodyData, 6> m_bodies{};
     bool     m_isAvailable = false;
     float    m_depthFps = 0.0f;
     uint64_t m_depthFrameCount = 0;

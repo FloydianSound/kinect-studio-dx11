@@ -1,6 +1,7 @@
 build/
 dist/
 settings.json
+visibility_mask.bin
 imgui.ini
 *.user
 *.pdb

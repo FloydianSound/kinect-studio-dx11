@@ -16,6 +16,7 @@
 #include "d3d11_context.h"
 #include "gpu_pipeline.h"
 #include "kinect_capture.h"
+#include "ndi_output.h"
 #include "settings.h"
 #include "spout_output.h"
 #include "ui_studio.h"
@@ -194,12 +195,19 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    // Load persisted static visibility mask (if present next to exe)
+    gpu.LoadVisibilityMask(GetVisibilityMaskPath());
+
     // Spout2 DX11 senders
     SpoutOutput spout;
     if (!spout.Initialize(d3d.GetDevice()))
     {
         std::fprintf(stderr, "Warning: Spout2 DX11 initialization failed\n");
     }
+
+    // NDI 6 async sender (dynamic runtime load)
+    NdiOutput ndi;
+    ndi.Initialize();
 
     // Kinect SDK 2.0 capture
     KinectCapture kinect;
@@ -245,18 +253,21 @@ int main(int argc, char** argv)
         // Compute demand so disabled specialty feeds cost zero GPU time when not previewed
         const bool allTiles = (settings.viewMode == StudioViewMode::Grid3x3All);
         const bool isHero = (settings.viewMode == StudioViewMode::SingleHero);
+        const bool ndiWantsIr = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::ActiveIr);
+        const bool ndiWantsDepth = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::Depth);
         FeedRenderDemand demand{};
         demand.irRgba    = settings.spoutIrRgbaEnabled || allTiles || (settings.viewMode == StudioViewMode::Grid2x2) || (isHero && settings.heroFeedIndex == 1);
         demand.depthRgba = settings.spoutDepthRgbaEnabled || allTiles || (settings.viewMode == StudioViewMode::Grid2x2) || (isHero && settings.heroFeedIndex == 2);
-        demand.irRaw     = settings.spoutIrEnabled || allTiles || (isHero && settings.heroFeedIndex == 4);
-        demand.depthRaw  = settings.spoutDepthEnabled;
-        demand.depthVis  = allTiles || (isHero && settings.heroFeedIndex == 5);
+        demand.irRaw     = settings.spoutIrEnabled || ndiWantsIr || allTiles || (isHero && settings.heroFeedIndex == 4);
+        demand.depthRaw  = settings.spoutDepthEnabled || (ndiWantsDepth && settings.depthFeedStyle != DepthFeedStyle::Raw16Bit);
+        demand.depthVis  = allTiles || (isHero && settings.heroFeedIndex == 5) || (ndiWantsDepth && settings.depthFeedStyle == DepthFeedStyle::Raw16Bit);
         demand.maskMatte = settings.spoutMaskEnabled || allTiles || (isHero && settings.heroFeedIndex == 6);
         demand.sensors   = settings.spoutSensorsEnabled || allTiles || (isHero && settings.heroFeedIndex == 7);
         demand.hybrid    = settings.spoutHybridEnabled || allTiles || (isHero && settings.heroFeedIndex == 8);
 
-        // Keep Depth/Color coordinate maps live for the active output space
-        kinect.SetNeedDepthMap(settings.UsesDepthMapping());
+        // Keep Depth/Color coordinate maps live for the active output space (and for pixel probe on raw Color tile)
+        const bool needDepthMapForProbe = settings.showPixelProbe || (settings.visBrushMode != VisibilityBrushMode::Off);
+        kinect.SetNeedDepthMap(settings.UsesDepthMapping() || needDepthMapForProbe);
         kinect.SetNeedColorMap(!settings.UsesDepthMapping());
 
         // Pull latest decoupled Kinect streams
@@ -276,6 +287,28 @@ int main(int argc, char** argv)
         spout.SendFeed(SpoutFeedId::Sensors,   gpu.GetSensorsTexture(),          settings.spoutSensorsEnabled);
         spout.SendFeed(SpoutFeedId::Hybrid,    gpu.GetHybridTexture(),           settings.spoutHybridEnabled);
 
+        // Publish NDI 6 async feed (BGRA8 double-buffered staging readback)
+        ID3D11Texture2D* ndiTex = gpu.GetOutputRgbaTexture();
+        switch (settings.ndiFeedSource)
+        {
+        case NdiFeedSource::Color:
+            ndiTex = gpu.GetColorTexture();
+            break;
+        case NdiFeedSource::Depth:
+            ndiTex = (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit)
+                ? gpu.GetDepthVisTexture()
+                : gpu.GetDepthRaw8Texture();
+            break;
+        case NdiFeedSource::ActiveIr:
+            ndiTex = gpu.GetIrRawTexture();
+            break;
+        case NdiFeedSource::OutputLayer:
+        default:
+            ndiTex = gpu.GetOutputRgbaTexture();
+            break;
+        }
+        ndi.SendTexture(d3d.GetDevice(), d3d.GetContext(), ndiTex, settings.ndiEnabled, "KinectV2-Studio");
+
         // Query live sender info
         StudioTelemetry tel{};
         tel.renderFps = io.Framerate;
@@ -291,6 +324,7 @@ int main(int argc, char** argv)
         tel.statusText = kinect.GetStatusText();
         for (int i = 0; i < SpoutOutput::kFeedCount; ++i)
             tel.spoutStatus[i] = spout.GetFeedStatus(static_cast<SpoutFeedId>(i));
+        tel.ndiStatus = ndi.GetStatus();
         tel.hwControlAvailable = snapshot.hwControlAvailable;
         tel.hwExposureMs = snapshot.hwExposureMs;
         tel.hwFrameIntervalMs = snapshot.hwFrameIntervalMs;
@@ -301,7 +335,7 @@ int main(int argc, char** argv)
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        StudioActions actions = ui.Render(settings, gpu, tel, dpiScale);
+        StudioActions actions = ui.Render(settings, gpu, kinect, snapshot, tel, dpiScale);
 
         if (actions.requestConnect)
             kinect.Connect();
@@ -313,6 +347,13 @@ int main(int argc, char** argv)
             kinect.SetCameraControlSettings(settings.ToCameraControlSettings());
         if (actions.requestReapplyCamera)
             kinect.RequestReapplyCameraSettings();
+        if (actions.requestClearVisMask)
+        {
+            gpu.ClearVisibilityMask();
+            gpu.SaveVisibilityMask(GetVisibilityMaskPath());
+        }
+        if (actions.requestSaveVisMask)
+            gpu.SaveVisibilityMask(GetVisibilityMaskPath());
         if (actions.requestSaveSettings)
             SaveSettings(settings);
         if (actions.requestResetSettings)
@@ -400,7 +441,9 @@ int main(int argc, char** argv)
     if (!isSmokeTest)
         SaveSettings(settings);
 
-    // Deterministic teardown order: SpoutDX MUST release before ID3D11Device!
+    // Deterministic teardown order: SpoutDX & NDI staging MUST release before ID3D11Device!
+    const NdiStatus smokeNdiStatus = ndi.GetStatus();
+    ndi.Shutdown();
     spout.Shutdown();
     gpu.Shutdown();
     ImGui_ImplDX11_Shutdown();
@@ -430,6 +473,10 @@ int main(int argc, char** argv)
             static_cast<unsigned long long>(snapshot.bodyIndexFrameCount));
         std::printf("Tracked Bodies: %d\n", snapshot.trackedBodies);
         std::printf("Working Set RAM: %.1f MB\n", smokeRamMb);
+        std::printf("NDI 6 Runtime: %s%s%s\n",
+            smokeNdiStatus.runtimeLoaded ? "LOADED" : "UNAVAILABLE",
+            smokeNdiStatus.version.empty() ? "" : " — ",
+            smokeNdiStatus.version.c_str());
         const bool enabledFlags[SpoutOutput::kFeedCount] = {
             settings.spoutRgbaEnabled,
             settings.spoutIrRgbaEnabled,

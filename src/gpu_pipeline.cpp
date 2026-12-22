@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 using Microsoft::WRL::ComPtr;
 
@@ -62,6 +63,13 @@ namespace
 
         float customUvScale[2];
         float customUvOffset[2];
+
+        int   visMaskEnabled;
+        int   bgEffect;
+        float invBgSize[2];
+
+        float bgSolidColor[3];
+        float pad4;
     };
 
     static_assert(sizeof(DepthCleanupCBData) % 16 == 0, "DepthCleanupCBData must be 16-byte aligned");
@@ -162,6 +170,8 @@ void GpuPipeline::Shutdown()
     m_psMaskChoke.Reset();
     m_psGaussianBlur.Reset();
     m_psRgbEdgeSnap.Reset();
+    m_psBgDownsample.Reset();
+    m_psBgBlur.Reset();
     m_psComposite.Reset();
     m_psPreviewDepth.Reset();
     m_psIrRaw.Reset();
@@ -186,6 +196,7 @@ void GpuPipeline::Shutdown()
     m_bodyIndexSRV.Reset(); m_bodyIndexTex.Reset();
     m_depthMapSRV.Reset(); m_depthMapTex.Reset();
     m_colorMapSRV.Reset(); m_colorMapTex.Reset();
+    m_visMaskSRV.Reset(); m_visMaskTex.Reset();
 
     for (int i = 0; i < 2; ++i)
     {
@@ -203,6 +214,10 @@ void GpuPipeline::Shutdown()
 
     m_maskPingRTV.Reset(); m_maskPingSRV.Reset(); m_maskPingTex.Reset();
     m_maskPongRTV.Reset(); m_maskPongSRV.Reset(); m_maskPongTex.Reset();
+    m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
+    m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
+    m_bgWidth = 0;
+    m_bgHeight = 0;
     m_outputRgbaRTV.Reset(); m_outputRgbaSRV.Reset(); m_outputRgbaTex.Reset();
     m_irRgbaRTV.Reset(); m_irRgbaSRV.Reset(); m_irRgbaTex.Reset();
     m_depthRgbaRTV.Reset(); m_depthRgbaSRV.Reset(); m_depthRgbaTex.Reset();
@@ -245,6 +260,8 @@ bool GpuPipeline::CompileShaders(D3D11Context& d3d, const std::filesystem::path&
         { "PSMaskChoke",     &m_psMaskChoke },
         { "PSGaussianBlur",  &m_psGaussianBlur },
         { "PSRgbEdgeSnap",   &m_psRgbEdgeSnap },
+        { "PSBgDownsample",  &m_psBgDownsample },
+        { "PSBgBlur",        &m_psBgBlur },
         { "PSComposite",     &m_psComposite },
         { "PSPreviewDepth",  &m_psPreviewDepth },
         { "PSIrRaw",         &m_psIrRaw },
@@ -333,11 +350,16 @@ bool GpuPipeline::CreateFixedResources(D3D11Context& d3d)
         !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, m_irTex, &m_irSRV) ||
         !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, m_bodyIndexTex, &m_bodyIndexSRV) ||
         !CreateTex2D(dev, CW, CH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, m_depthMapTex, &m_depthMapSRV) ||
-        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, m_colorMapTex, &m_colorMapSRV))
+        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, m_colorMapTex, &m_colorMapSRV) ||
+        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE, m_visMaskTex, &m_visMaskSRV))
     {
         d3d.RecordError("Failed to create Kinect input textures");
         return false;
     }
+
+    m_visMaskCpu.assign(static_cast<size_t>(DW) * DH * 2, 0);
+    m_visMaskDirty = true;
+    m_visMaskHasStrokes = false;
 
     std::vector<uint8_t> initBi(static_cast<size_t>(DW) * DH, 255);
     d3d.GetContext()->UpdateSubresource(m_bodyIndexTex.Get(), 0, nullptr, initBi.data(), DW, 0);
@@ -396,6 +418,8 @@ bool GpuPipeline::EnsureOutputResources(D3D11Context& d3d, uint32_t w, uint32_t 
 
     m_maskPingRTV.Reset(); m_maskPingSRV.Reset(); m_maskPingTex.Reset();
     m_maskPongRTV.Reset(); m_maskPongSRV.Reset(); m_maskPongTex.Reset();
+    m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
+    m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
     m_outputRgbaRTV.Reset(); m_outputRgbaSRV.Reset(); m_outputRgbaTex.Reset();
     m_irRgbaRTV.Reset(); m_irRgbaSRV.Reset(); m_irRgbaTex.Reset();
     m_depthRgbaRTV.Reset(); m_depthRgbaSRV.Reset(); m_depthRgbaTex.Reset();
@@ -405,9 +429,13 @@ bool GpuPipeline::EnsureOutputResources(D3D11Context& d3d, uint32_t w, uint32_t 
 
     ID3D11Device* dev = d3d.GetDevice();
     const UINT rtFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    const uint32_t bgW = std::max(1u, w / 2u);
+    const uint32_t bgH = std::max(1u, h / 2u);
 
     if (!CreateTex2D(dev, w, h, DXGI_FORMAT_R16_FLOAT, rtFlags, m_maskPingTex, &m_maskPingSRV, &m_maskPingRTV) ||
         !CreateTex2D(dev, w, h, DXGI_FORMAT_R16_FLOAT, rtFlags, m_maskPongTex, &m_maskPongSRV, &m_maskPongRTV) ||
+        !CreateTex2D(dev, bgW, bgH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_bgPingTex, &m_bgPingSRV, &m_bgPingRTV) ||
+        !CreateTex2D(dev, bgW, bgH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_bgPongTex, &m_bgPongSRV, &m_bgPongRTV) ||
         !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_outputRgbaTex, &m_outputRgbaSRV, &m_outputRgbaRTV) ||
         !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_irRgbaTex, &m_irRgbaSRV, &m_irRgbaRTV) ||
         !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_depthRgbaTex, &m_depthRgbaSRV, &m_depthRgbaRTV) ||
@@ -421,6 +449,8 @@ bool GpuPipeline::EnsureOutputResources(D3D11Context& d3d, uint32_t w, uint32_t 
 
     m_outWidth = w;
     m_outHeight = h;
+    m_bgWidth = bgW;
+    m_bgHeight = bgH;
     return true;
 }
 
@@ -447,10 +477,130 @@ void GpuPipeline::RunFullscreenPass(
         ctx->PSSetShaderResources(0, srvCount, srvs);
     ctx->Draw(3, 0);
 
-    ID3D11ShaderResourceView* nullSrvs[7]{};
-    ctx->PSSetShaderResources(0, 7, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[9]{};
+    ctx->PSSetShaderResources(0, 9, nullSrvs);
     ID3D11RenderTargetView* nullRtv[1] = { nullptr };
     ctx->OMSetRenderTargets(1, nullRtv, nullptr);
+}
+
+void GpuPipeline::PaintVisibilityMask(float depthX, float depthY, float radiusPx, VisibilityBrushMode mode)
+{
+    if (mode == VisibilityBrushMode::Off)
+        return;
+
+    constexpr int DW = static_cast<int>(KinectCapture::kDepthWidth);
+    constexpr int DH = static_cast<int>(KinectCapture::kDepthHeight);
+    if (m_visMaskCpu.size() != static_cast<size_t>(DW) * DH * 2)
+        m_visMaskCpu.assign(static_cast<size_t>(DW) * DH * 2, 0);
+
+    const float r = std::clamp(radiusPx, 1.5f, 80.0f);
+    const int minX = std::max(0, static_cast<int>(std::floor(depthX - r)));
+    const int maxX = std::min(DW - 1, static_cast<int>(std::ceil(depthX + r)));
+    const int minY = std::max(0, static_cast<int>(std::floor(depthY - r)));
+    const int maxY = std::min(DH - 1, static_cast<int>(std::ceil(depthY + r)));
+
+    const float r2 = r * r;
+    const float softStart = std::max(0.0f, r - 2.0f);
+
+    for (int y = minY; y <= maxY; ++y)
+    {
+        for (int x = minX; x <= maxX; ++x)
+        {
+            const float dx = static_cast<float>(x) - depthX;
+            const float dy = static_cast<float>(y) - depthY;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > r2)
+                continue;
+
+            const float dist = std::sqrt(d2);
+            const float falloff = (dist <= softStart) ? 1.0f : std::clamp(1.0f - (dist - softStart) / std::max(0.5f, r - softStart), 0.0f, 1.0f);
+            const size_t idx = (static_cast<size_t>(y) * DW + static_cast<size_t>(x)) * 2;
+
+            if (mode == VisibilityBrushMode::Erase)
+            {
+                const float curG = static_cast<float>(m_visMaskCpu[idx + 1]) / 255.0f;
+                const float newG = curG * (1.0f - falloff);
+                m_visMaskCpu[idx + 1] = static_cast<uint8_t>(std::round(newG * 255.0f));
+                if (m_visMaskCpu[idx + 1] == 0)
+                    m_visMaskCpu[idx] = 0;
+            }
+            else
+            {
+                const uint8_t targetR = (mode == VisibilityBrushMode::Keep) ? 255u : 0u;
+                const uint8_t targetG = static_cast<uint8_t>(std::round(falloff * 255.0f));
+                if (targetG >= m_visMaskCpu[idx + 1] || m_visMaskCpu[idx] != targetR)
+                {
+                    m_visMaskCpu[idx] = targetR;
+                    m_visMaskCpu[idx + 1] = std::max(m_visMaskCpu[idx + 1], targetG);
+                }
+                m_visMaskHasStrokes = true;
+            }
+        }
+    }
+    m_visMaskDirty = true;
+}
+
+void GpuPipeline::ClearVisibilityMask()
+{
+    constexpr size_t bytes = static_cast<size_t>(KinectCapture::kDepthWidth) * KinectCapture::kDepthHeight * 2;
+    m_visMaskCpu.assign(bytes, 0);
+    m_visMaskDirty = true;
+    m_visMaskHasStrokes = false;
+}
+
+bool GpuPipeline::LoadVisibilityMask(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open())
+        return false;
+
+    char magic[4]{};
+    uint32_t w = 0, h = 0;
+    in.read(magic, 4);
+    in.read(reinterpret_cast<char*>(&w), 4);
+    in.read(reinterpret_cast<char*>(&h), 4);
+    if (!in || std::memcmp(magic, "KV2M", 4) != 0 ||
+        w != KinectCapture::kDepthWidth || h != KinectCapture::kDepthHeight)
+        return false;
+
+    const size_t bytes = static_cast<size_t>(w) * h * 2;
+    std::vector<uint8_t> buf(bytes, 0);
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes));
+    if (!in)
+        return false;
+
+    m_visMaskCpu.swap(buf);
+    m_visMaskDirty = true;
+    m_visMaskHasStrokes = false;
+    for (size_t i = 1; i < m_visMaskCpu.size(); i += 2)
+    {
+        if (m_visMaskCpu[i] > 0)
+        {
+            m_visMaskHasStrokes = true;
+            break;
+        }
+    }
+    return true;
+}
+
+bool GpuPipeline::SaveVisibilityMask(const std::filesystem::path& path) const
+{
+    const uint32_t w = KinectCapture::kDepthWidth;
+    const uint32_t h = KinectCapture::kDepthHeight;
+    const size_t bytes = static_cast<size_t>(w) * h * 2;
+    if (m_visMaskCpu.size() != bytes)
+        return false;
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open())
+        return false;
+
+    const char magic[4] = { 'K', 'V', '2', 'M' };
+    out.write(magic, 4);
+    out.write(reinterpret_cast<const char*>(&w), 4);
+    out.write(reinterpret_cast<const char*>(&h), 4);
+    out.write(reinterpret_cast<const char*>(m_visMaskCpu.data()), static_cast<std::streamsize>(bytes));
+    return static_cast<bool>(out);
 }
 
 bool GpuPipeline::UpdateAndExecute(
@@ -483,6 +633,11 @@ bool GpuPipeline::UpdateAndExecute(
         ctx->UpdateSubresource(m_depthMapTex.Get(), 0, nullptr, snap.depthMapRG32.data(), CW * 8, 0);
     if (snap.hasNewColorMap && snap.colorMapRG32.size() == static_cast<size_t>(DW) * DH * 2)
         ctx->UpdateSubresource(m_colorMapTex.Get(), 0, nullptr, snap.colorMapRG32.data(), DW * 8, 0);
+    if (m_visMaskDirty && m_visMaskCpu.size() == static_cast<size_t>(DW) * DH * 2)
+    {
+        ctx->UpdateSubresource(m_visMaskTex.Get(), 0, nullptr, m_visMaskCpu.data(), DW * 2, 0);
+        m_visMaskDirty = false;
+    }
 
     // 2. Depth Cleanup Compute Pipeline (512x424)
     {
@@ -631,6 +786,15 @@ bool GpuPipeline::UpdateAndExecute(
         }
     }
 
+    gcb.visMaskEnabled = settings.visMaskEnabled ? 1 : 0;
+    gcb.bgEffect = static_cast<int>(settings.bgEffect);
+    gcb.invBgSize[0] = 1.0f / static_cast<float>(std::max(1u, m_bgWidth));
+    gcb.invBgSize[1] = 1.0f / static_cast<float>(std::max(1u, m_bgHeight));
+    gcb.bgSolidColor[0] = settings.bgSolidColor[0];
+    gcb.bgSolidColor[1] = settings.bgSolidColor[1];
+    gcb.bgSolidColor[2] = settings.bgSolidColor[2];
+    gcb.pad4 = 0.0f;
+
     ID3D11Buffer* gcbBuf = m_cbGreenscreen.Get();
     ctx->PSSetConstantBuffers(0, 1, &gcbBuf);
     auto uploadGcb = [&]() {
@@ -640,11 +804,12 @@ bool GpuPipeline::UpdateAndExecute(
     // Pass A: Build unified mask at output resolution -> m_maskPing
     {
         uploadGcb();
-        ID3D11ShaderResourceView* srvs[7] = {
+        ID3D11ShaderResourceView* srvs[8] = {
             m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irSRV.Get(),
-            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(), nullptr
+            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(),
+            nullptr, m_visMaskSRV.Get()
         };
-        RunFullscreenPass(ctx, m_psBuildMask.Get(), m_maskPingRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+        RunFullscreenPass(ctx, m_psBuildMask.Get(), m_maskPingRTV.Get(), m_outWidth, m_outHeight, srvs, 8);
     }
 
     ID3D11ShaderResourceView* currMaskSRV = m_maskPingSRV.Get();
@@ -700,30 +865,68 @@ bool GpuPipeline::UpdateAndExecute(
         swapMasks();
     }
 
+    // Optional Pass D2: Blurred Background pyramid (half-res separable Gaussian)
+    ID3D11ShaderResourceView* currBgSRV = nullptr;
+    if (settings.bgEffect == BackgroundEffect::BlurBackground)
+    {
+        uploadGcb();
+        ID3D11ShaderResourceView* dsSrvs[9] = {
+            m_colorSRV.Get(), nullptr, nullptr, nullptr,
+            m_depthMapSRV.Get(), m_colorMapSRV.Get(), nullptr, nullptr, nullptr
+        };
+        RunFullscreenPass(ctx, m_psBgDownsample.Get(), m_bgPingRTV.Get(), m_bgWidth, m_bgHeight, dsSrvs, 9);
+
+        currBgSRV = m_bgPingSRV.Get();
+        ID3D11RenderTargetView* currBgRTV = m_bgPingRTV.Get();
+        ID3D11ShaderResourceView* otherBgSRV = m_bgPongSRV.Get();
+        ID3D11RenderTargetView* otherBgRTV = m_bgPongRTV.Get();
+        auto swapBg = [&]() {
+            std::swap(currBgSRV, otherBgSRV);
+            std::swap(currBgRTV, otherBgRTV);
+        };
+
+        const int bgPasses = std::clamp(settings.bgBlurPasses, 1, 8);
+        for (int p = 0; p < bgPasses; ++p)
+        {
+            gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
+            uploadGcb();
+            ID3D11ShaderResourceView* bSrvsH[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
+            RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsH, 9);
+            swapBg();
+
+            gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
+            uploadGcb();
+            ID3D11ShaderResourceView* bSrvsV[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
+            RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsV, 9);
+            swapBg();
+        }
+    }
+
     // Pass E: All 6 processed feeds at unified (m_outWidth x m_outHeight) sharing currMaskSRV
     {
         uploadGcb();
-        ID3D11ShaderResourceView* srvs[7] = {
+        ID3D11ShaderResourceView* srvs[9] = {
             m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irSRV.Get(),
-            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(), currMaskSRV
+            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(),
+            currMaskSRV, m_visMaskSRV.Get(), currBgSRV
         };
 
-        RunFullscreenPass(ctx, m_psComposite.Get(), m_outputRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+        RunFullscreenPass(ctx, m_psComposite.Get(), m_outputRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
 
         if (demand.irRgba)
-            RunFullscreenPass(ctx, m_psIrRgba.Get(), m_irRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+            RunFullscreenPass(ctx, m_psIrRgba.Get(), m_irRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
 
         if (demand.depthRgba)
-            RunFullscreenPass(ctx, m_psDepthRgba.Get(), m_depthRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+            RunFullscreenPass(ctx, m_psDepthRgba.Get(), m_depthRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
 
         if (demand.maskMatte)
-            RunFullscreenPass(ctx, m_psMaskMatte.Get(), m_maskMatteRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+            RunFullscreenPass(ctx, m_psMaskMatte.Get(), m_maskMatteRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
 
         if (demand.sensors)
-            RunFullscreenPass(ctx, m_psPackedSensors.Get(), m_sensorsRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+            RunFullscreenPass(ctx, m_psPackedSensors.Get(), m_sensorsRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
 
         if (demand.hybrid)
-            RunFullscreenPass(ctx, m_psHybridIrRgb.Get(), m_hybridRTV.Get(), m_outWidth, m_outHeight, srvs, 7);
+            RunFullscreenPass(ctx, m_psHybridIrRgb.Get(), m_hybridRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
     }
 
     // Pass F: Raw native 512x424 specialty & preview outputs (never warped)

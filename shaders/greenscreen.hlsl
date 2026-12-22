@@ -35,6 +35,13 @@ cbuffer GreenscreenCB : register(b0)
 
     float2 gCustomUvScale;
     float2 gCustomUvOffset;
+
+    int    gVisMaskEnabled;
+    int    gBgEffect;
+    float2 gInvBgSize;
+
+    float3 gBgSolidColor;
+    float  gPad4;
 };
 
 SamplerState LinearClamp : register(s0);
@@ -48,6 +55,8 @@ Texture2D<float>  BodyIndexImage    : register(t3);
 Texture2D<float2> DepthMappingImage : register(t4);
 Texture2D<float2> ColorMappingImage : register(t5);
 Texture2D<float>  MaskImage         : register(t6);
+Texture2D<float2> VisMaskImage      : register(t7); // 512x424 R=keep(1)/hide(0), G=weight(0..1)
+Texture2D<float4> BgImage           : register(t8); // Half-res blurred background for BG Effect
 
 struct VSOut
 {
@@ -191,6 +200,13 @@ float4 PSBuildMask(VSOut i) : SV_Target
     else                 // Opaque
         val = 1.0;
 
+    // Static paintable visibility mask (exact obs-kinect/visibility_mask.effect semantics)
+    if (gVisMaskEnabled != 0 && validCoord)
+    {
+        float2 vm = VisMaskImage.Sample(LinearClamp, texCoords).rg;
+        val = lerp(val, vm.r, vm.g);
+    }
+
     return float4(val, val, val, 1.0);
 }
 
@@ -286,6 +302,48 @@ float4 PSRgbEdgeSnap(VSOut i) : SV_Target
     return float4(outM, outM, outM, 1.0);
 }
 
+float4 PSBgDownsample(VSOut i) : SV_Target
+{
+    float3 rgb;
+    if (gUseDepthMapping != 0)
+    {
+        bool inBounds;
+        float2 cuv = MapColorUv(i.uv, inBounds);
+        if (!inBounds)
+            return float4(0.0, 0.0, 0.0, 1.0);
+        rgb = ColorImage.Sample(LinearClamp, cuv).rgb;
+    }
+    else
+    {
+        float2 colorPx = ColorMappingImage.Sample(PointClamp, i.uv).xy;
+        float2 cUv = colorPx * gInvColorSize;
+        bool validC = isfinite(cUv.x) && isfinite(cUv.y) &&
+                      cUv.x >= 0.0 && cUv.y >= 0.0 &&
+                      cUv.x <= 1.0 && cUv.y <= 1.0;
+        rgb = validC ? ColorImage.Sample(LinearClamp, cUv).rgb : float3(0.0, 0.0, 0.0);
+    }
+    rgb = saturate(rgb * gExposureMul * gGain);
+    return float4(rgb, 1.0);
+}
+
+float4 PSBgBlur(VSOut i) : SV_Target
+{
+    static const float KernelOffsets[3] = { 0.0f, 1.3846153846f, 3.2307692308f };
+    static const float BlurWeights[3]   = { 0.2270270270f, 0.3162162162f, 0.0702702703f };
+
+    float3 acc = BgImage.Sample(LinearClamp, i.uv).rgb * BlurWeights[0];
+
+    [unroll]
+    for (int k = 1; k < 3; ++k)
+    {
+        float2 offset = gInvBgSize * gFilterDir * KernelOffsets[k];
+        acc += BlurWeights[k] * (BgImage.Sample(LinearClamp, i.uv + offset).rgb +
+                                 BgImage.Sample(LinearClamp, i.uv - offset).rgb);
+    }
+
+    return float4(acc, 1.0);
+}
+
 float4 PSComposite(VSOut i) : SV_Target
 {
     float3 rgb;
@@ -294,7 +352,13 @@ float4 PSComposite(VSOut i) : SV_Target
         bool inBounds;
         float2 cuv = MapColorUv(i.uv, inBounds);
         if (!inBounds)
+        {
+            if (gBgEffect == 2)
+                return float4(gBgSolidColor, 1.0);
+            if (gBgEffect == 1)
+                return float4(0.0, 0.0, 0.0, 1.0);
             return float4(0.0, 0.0, 0.0, 0.0);
+        }
         rgb = ColorImage.Sample(LinearClamp, cuv).rgb;
     }
     else
@@ -309,6 +373,16 @@ float4 PSComposite(VSOut i) : SV_Target
 
     rgb = saturate(rgb * gExposureMul * gGain);
     float a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
+
+    if (gBgEffect == 1) // Blur Background
+    {
+        float3 bgRgb = BgImage.Sample(LinearClamp, i.uv).rgb;
+        return float4(lerp(bgRgb, rgb, a), 1.0);
+    }
+    if (gBgEffect == 2) // Solid Color Backdrop
+    {
+        return float4(lerp(gBgSolidColor, rgb, a), 1.0);
+    }
 
     if (gPremultiply != 0)
         rgb *= a;

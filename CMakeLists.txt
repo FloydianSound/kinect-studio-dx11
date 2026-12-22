@@ -125,6 +125,16 @@ if(NOT EXISTS "${NUISENSORLIB_DIR}/NuiSensorLib.lib")
     endif()
 endif()
 
+# --- NDI 6 SDK (optional header-only dynamic load of Processing.NDI.Lib.x64.dll) ---
+set(NDI_SDK_DIR "C:/Program Files/NDI/NDI 6 SDK" CACHE PATH "NDI 6 SDK root")
+set(HAS_NDI_SDK 0)
+if(EXISTS "${NDI_SDK_DIR}/Include/Processing.NDI.Lib.h")
+    message(STATUS "Found NDI 6 SDK headers at ${NDI_SDK_DIR}/Include")
+    set(HAS_NDI_SDK 1)
+else()
+    message(WARNING "NDI 6 SDK headers not found at ${NDI_SDK_DIR}/Include — NDI output will be disabled")
+endif()
+
 # --- Main executable ---
 add_executable(kinect-studio-dx11
     src/main.cpp
@@ -134,6 +144,7 @@ add_executable(kinect-studio-dx11
     src/kinect_capture.cpp
     src/gpu_pipeline.cpp
     src/spout_output.cpp
+    src/ndi_output.cpp
     src/ui_studio.cpp
 )
 
@@ -142,6 +153,9 @@ target_include_directories(kinect-studio-dx11 PRIVATE
     "${KINECT_SDK_DIR}/inc"
     "${NUISENSORLIB_DIR}"
 )
+if(HAS_NDI_SDK)
+    target_include_directories(kinect-studio-dx11 PRIVATE "${NDI_SDK_DIR}/Include")
+endif()
 
 target_compile_definitions(kinect-studio-dx11 PRIVATE
     UNICODE
@@ -149,6 +163,7 @@ target_compile_definitions(kinect-studio-dx11 PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     HAS_NUISENSOR_LIB=1
+    HAS_NDI_SDK=${HAS_NDI_SDK}
 )
 
 if(MSVC)
