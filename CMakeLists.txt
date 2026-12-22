@@ -143,6 +143,8 @@ add_executable(kinect-studio-dx11
     src/kinect_camera_control.cpp
     src/kinect_capture.cpp
     src/gpu_pipeline.cpp
+    src/stage_3d.cpp
+    src/hd_face_tracker.cpp
     src/spout_output.cpp
     src/ndi_output.cpp
     src/ui_studio.cpp
@@ -196,16 +198,51 @@ add_custom_command(TARGET kinect-studio-dx11 POST_BUILD
     COMMENT "Copying HLSL shaders next to executable"
 )
 
+# Optional Face redistributable (lazy-loaded only when HD Face is enabled)
+set(KINECT_FACE_DLL "${KINECT_SDK_DIR}/Redist/Face/x64/Kinect20.Face.dll")
+set(KINECT_FACE_DB  "${KINECT_SDK_DIR}/Redist/Face/x64/NuiDatabase")
+if(EXISTS "${KINECT_FACE_DLL}")
+    add_custom_command(TARGET kinect-studio-dx11 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${KINECT_FACE_DLL}"
+            "$<TARGET_FILE_DIR:kinect-studio-dx11>/Kinect20.Face.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${KINECT_FACE_DB}"
+            "$<TARGET_FILE_DIR:kinect-studio-dx11>/NuiDatabase"
+        COMMENT "Copying Kinect20.Face.dll and NuiDatabase for lazy HD Face tracking"
+    )
+endif()
+
 # Package portable dist/ directory
 set(DIST_DIR "${CMAKE_SOURCE_DIR}/dist")
-add_custom_target(package_dist ALL
-    DEPENDS kinect-studio-dx11
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DIR}/shaders"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE:kinect-studio-dx11>"
-        "${DIST_DIR}/kinect-studio-dx11.exe"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-        "${DIST_DIR}/shaders"
-    COMMENT "Packaging portable dist/ directory"
-)
+if(EXISTS "${KINECT_FACE_DLL}")
+    add_custom_target(package_dist ALL
+        DEPENDS kinect-studio-dx11
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DIR}/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:kinect-studio-dx11>"
+            "${DIST_DIR}/kinect-studio-dx11.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+            "${DIST_DIR}/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${KINECT_FACE_DLL}"
+            "${DIST_DIR}/Kinect20.Face.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${KINECT_FACE_DB}"
+            "${DIST_DIR}/NuiDatabase"
+        COMMENT "Packaging portable dist/ directory"
+    )
+else()
+    add_custom_target(package_dist ALL
+        DEPENDS kinect-studio-dx11
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DIR}/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:kinect-studio-dx11>"
+            "${DIST_DIR}/kinect-studio-dx11.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+            "${DIST_DIR}/shaders"
+        COMMENT "Packaging portable dist/ directory"
+    )
+endif()

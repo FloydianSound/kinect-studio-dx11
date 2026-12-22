@@ -21,6 +21,7 @@ enum class SpoutFeedId : int
     Mask,         // kinect_v2_mask       (Standalone opaque silhouette matte)
     Sensors,      // kinect_v2_sensors    (Packed multi-sensor RGBA)
     Hybrid,       // kinect_v2_hybrid     (Active IR Luma + RGB Chroma)
+    Stage3D,      // kinect_v2_3d         (3D Point Cloud Stage 1280x720)
 
     Count
 };

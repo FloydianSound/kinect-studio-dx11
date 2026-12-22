@@ -83,9 +83,10 @@ bool LoadSettings(AppSettings& s)
         s.spoutMaskEnabled      = j.value("spoutMaskEnabled", s.spoutMaskEnabled);
         s.spoutSensorsEnabled   = j.value("spoutSensorsEnabled", s.spoutSensorsEnabled);
         s.spoutHybridEnabled    = j.value("spoutHybridEnabled", s.spoutHybridEnabled);
+        s.spout3dEnabled        = j.value("spout3dEnabled", s.spout3dEnabled);
 
         s.ndiEnabled = j.value("ndiEnabled", s.ndiEnabled);
-        int ndiSrc = std::clamp(j.value("ndiFeedSource", static_cast<int>(s.ndiFeedSource)), 0, 3);
+        int ndiSrc = std::clamp(j.value("ndiFeedSource", static_cast<int>(s.ndiFeedSource)), 0, 4);
         s.ndiFeedSource = static_cast<NdiFeedSource>(ndiSrc);
 
         int depthStyle = std::clamp(j.value("depthFeedStyle", static_cast<int>(s.depthFeedStyle)), 0, 2);
@@ -164,6 +165,34 @@ bool LoadSettings(AppSettings& s)
         s.showSkeletonOverlay = j.value("showSkeletonOverlay", s.showSkeletonOverlay);
         s.showPixelProbe = j.value("showPixelProbe", s.showPixelProbe);
 
+        s.cam3dYawDeg = j.value("cam3dYawDeg", s.cam3dYawDeg);
+        s.cam3dPitchDeg = std::clamp(j.value("cam3dPitchDeg", s.cam3dPitchDeg), -89.0f, 89.0f);
+        s.cam3dDistance = std::clamp(j.value("cam3dDistance", s.cam3dDistance), 0.3f, 20.0f);
+        if (j.contains("cam3dTarget") && j["cam3dTarget"].is_array() && j["cam3dTarget"].size() == 3)
+        {
+            for (int i = 0; i < 3; ++i)
+                s.cam3dTarget[i] = j["cam3dTarget"][i].get<float>();
+        }
+        s.stage3dStride = std::clamp(j.value("stage3dStride", s.stage3dStride), 1, 3);
+        s.stage3dPointSizeMm = std::clamp(j.value("stage3dPointSizeMm", s.stage3dPointSizeMm), 2.0f, 24.0f);
+        s.stage3dSphereImpostor = j.value("stage3dSphereImpostor", s.stage3dSphereImpostor);
+        int cMode = std::clamp(j.value("stage3dColorMode", static_cast<int>(s.stage3dColorMode)), 0, 3);
+        s.stage3dColorMode = static_cast<PointColorMode>(cMode);
+        s.stage3dForegroundOnly = j.value("stage3dForegroundOnly", s.stage3dForegroundOnly);
+        s.stage3dFloorLevelEnabled = j.value("stage3dFloorLevelEnabled", s.stage3dFloorLevelEnabled);
+        s.stage3dUseSdkFloor = j.value("stage3dUseSdkFloor", s.stage3dUseSdkFloor);
+        s.stage3dFloorHeightTrim = std::clamp(j.value("stage3dFloorHeightTrim", s.stage3dFloorHeightTrim), -1.0f, 1.0f);
+        s.stage3dFloorYawTrimDeg = std::clamp(j.value("stage3dFloorYawTrimDeg", s.stage3dFloorYawTrimDeg), -180.0f, 180.0f);
+        s.stage3dGizmoGrid = j.value("stage3dGizmoGrid", s.stage3dGizmoGrid);
+        s.stage3dGizmoFrustum = j.value("stage3dGizmoFrustum", s.stage3dGizmoFrustum);
+        s.stage3dGizmoSkeleton = j.value("stage3dGizmoSkeleton", s.stage3dGizmoSkeleton);
+        s.stage3dGizmoMicField = j.value("stage3dGizmoMicField", s.stage3dGizmoMicField);
+        s.stage3dGizmoHdFace = j.value("stage3dGizmoHdFace", s.stage3dGizmoHdFace);
+        s.stage3dOutputGizmos = j.value("stage3dOutputGizmos", s.stage3dOutputGizmos);
+        s.audioBeamManual = j.value("audioBeamManual", s.audioBeamManual);
+        s.audioBeamManualAngleDeg = std::clamp(j.value("audioBeamManualAngleDeg", s.audioBeamManualAngleDeg), -50.0f, 50.0f);
+        s.hdFaceEnabled = j.value("hdFaceEnabled", s.hdFaceEnabled);
+
         s.ClampDepthRangeToMode();
         return true;
     }
@@ -192,6 +221,7 @@ bool SaveSettings(const AppSettings& s)
         {"spoutMaskEnabled", s.spoutMaskEnabled},
         {"spoutSensorsEnabled", s.spoutSensorsEnabled},
         {"spoutHybridEnabled", s.spoutHybridEnabled},
+        {"spout3dEnabled", s.spout3dEnabled},
         {"ndiEnabled", s.ndiEnabled},
         {"ndiFeedSource", static_cast<int>(s.ndiFeedSource)},
         {"depthFeedStyle", static_cast<int>(s.depthFeedStyle)},
@@ -244,7 +274,29 @@ bool SaveSettings(const AppSettings& s)
         {"heroFeedIndex", s.heroFeedIndex},
         {"showCheckerboard", s.showCheckerboard},
         {"showSkeletonOverlay", s.showSkeletonOverlay},
-        {"showPixelProbe", s.showPixelProbe}
+        {"showPixelProbe", s.showPixelProbe},
+        {"cam3dYawDeg", s.cam3dYawDeg},
+        {"cam3dPitchDeg", s.cam3dPitchDeg},
+        {"cam3dDistance", s.cam3dDistance},
+        {"cam3dTarget", {s.cam3dTarget[0], s.cam3dTarget[1], s.cam3dTarget[2]}},
+        {"stage3dStride", s.stage3dStride},
+        {"stage3dPointSizeMm", s.stage3dPointSizeMm},
+        {"stage3dSphereImpostor", s.stage3dSphereImpostor},
+        {"stage3dColorMode", static_cast<int>(s.stage3dColorMode)},
+        {"stage3dForegroundOnly", s.stage3dForegroundOnly},
+        {"stage3dFloorLevelEnabled", s.stage3dFloorLevelEnabled},
+        {"stage3dUseSdkFloor", s.stage3dUseSdkFloor},
+        {"stage3dFloorHeightTrim", s.stage3dFloorHeightTrim},
+        {"stage3dFloorYawTrimDeg", s.stage3dFloorYawTrimDeg},
+        {"stage3dGizmoGrid", s.stage3dGizmoGrid},
+        {"stage3dGizmoFrustum", s.stage3dGizmoFrustum},
+        {"stage3dGizmoSkeleton", s.stage3dGizmoSkeleton},
+        {"stage3dGizmoMicField", s.stage3dGizmoMicField},
+        {"stage3dGizmoHdFace", s.stage3dGizmoHdFace},
+        {"stage3dOutputGizmos", s.stage3dOutputGizmos},
+        {"audioBeamManual", s.audioBeamManual},
+        {"audioBeamManualAngleDeg", s.audioBeamManualAngleDeg},
+        {"hdFaceEnabled", s.hdFaceEnabled}
     };
 
     try

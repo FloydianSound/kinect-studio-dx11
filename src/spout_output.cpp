@@ -15,7 +15,8 @@ namespace
         "kinect_v2_depth",
         "kinect_v2_mask",
         "kinect_v2_sensors",
-        "kinect_v2_hybrid"
+        "kinect_v2_hybrid",
+        "kinect_v2_3d"
     };
 }
 

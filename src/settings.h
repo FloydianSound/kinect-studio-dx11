@@ -82,7 +82,16 @@ enum class NdiFeedSource : int
     OutputLayer = 0,
     Color       = 1,
     Depth       = 2,
-    ActiveIr    = 3
+    ActiveIr    = 3,
+    Stage3D     = 4
+};
+
+enum class PointColorMode : int
+{
+    LiveRgb       = 0,
+    ActiveIr      = 1,
+    DepthGradient = 2,
+    BodyColor     = 3
 };
 
 enum class BackgroundEffect : int
@@ -128,6 +137,7 @@ struct AppSettings
     bool spoutMaskEnabled      = false; // kinect_v2_mask
     bool spoutSensorsEnabled   = false; // kinect_v2_sensors
     bool spoutHybridEnabled    = false; // kinect_v2_hybrid
+    bool spout3dEnabled        = false; // kinect_v2_3d
 
     // NDI 6 Output
     bool          ndiEnabled    = false;
@@ -215,6 +225,34 @@ struct AppSettings
     bool showCheckerboard = true;
     bool showSkeletonOverlay = true;
     bool showPixelProbe = true;
+
+    // Phase 3: 3D Point Cloud Stage
+    float          cam3dYawDeg = 0.0f;
+    float          cam3dPitchDeg = 14.0f;
+    float          cam3dDistance = 3.2f;
+    float          cam3dTarget[3] = { 0.0f, 0.9f, 2.0f };
+    int            stage3dStride = 2;              // 1=Full 217k, 2=Fast 54k, 3=Light 24k
+    float          stage3dPointSizeMm = 8.0f;      // 2.0..24.0
+    bool           stage3dSphereImpostor = true;
+    PointColorMode stage3dColorMode = PointColorMode::LiveRgb;
+    bool           stage3dForegroundOnly = false;
+    bool           stage3dFloorLevelEnabled = true;
+    bool           stage3dUseSdkFloor = true;
+    float          stage3dFloorHeightTrim = 0.0f;  // -1.0..+1.0 m
+    float          stage3dFloorYawTrimDeg = 0.0f;  // -180..+180 deg
+    bool           stage3dGizmoGrid = true;
+    bool           stage3dGizmoFrustum = true;
+    bool           stage3dGizmoSkeleton = true;
+    bool           stage3dGizmoMicField = true;
+    bool           stage3dGizmoHdFace = true;
+    bool           stage3dOutputGizmos = false;    // false = preview only (clean Spout/NDI output)
+
+    // Phase 3: Audio & Beam Steering
+    bool  audioBeamManual = false;
+    float audioBeamManualAngleDeg = 0.0f;          // -50..+50
+
+    // Phase 3: Optional lazy-loaded HD Face (Kinect20.Face.dll)
+    bool  hdFaceEnabled = false;
 
     void ClampDepthRangeToMode();
     float MinAllowedDepthMm() const { return extendedDepthRange ? 350.0f : 500.0f; }

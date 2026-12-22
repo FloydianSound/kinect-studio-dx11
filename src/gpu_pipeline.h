@@ -64,6 +64,13 @@ public:
         return (s.depthFeedStyle == DepthFeedStyle::Raw16Bit) ? m_depthRaw16Tex.Get() : m_depthRaw8Tex.Get();
     }
 
+    // Read-only sensor SRVs for Stage3D HLSL point cloud renderer
+    ID3D11ShaderResourceView* GetCleanDepthSRV() const { return m_cleanDepthSRV.Get(); }
+    ID3D11ShaderResourceView* GetRawDepthSRV() const { return m_rawDepthSRV.Get(); }
+    ID3D11ShaderResourceView* GetIrSensorSRV() const { return m_irSRV.Get(); }
+    ID3D11ShaderResourceView* GetBodyIndexSRV() const { return m_bodyIndexSRV.Get(); }
+    ID3D11ShaderResourceView* GetColorMapSRV() const { return m_colorMapSRV.Get(); }
+
     // Paintable static Visibility Mask (512x424 R8G8_UNORM: R=keep/hide, G=weight)
     void PaintVisibilityMask(float depthX, float depthY, float radiusPx, VisibilityBrushMode mode);
     void ClearVisibilityMask();

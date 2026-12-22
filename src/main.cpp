@@ -15,10 +15,12 @@
 
 #include "d3d11_context.h"
 #include "gpu_pipeline.h"
+#include "hd_face_tracker.h"
 #include "kinect_capture.h"
 #include "ndi_output.h"
 #include "settings.h"
 #include "spout_output.h"
+#include "stage_3d.h"
 #include "ui_studio.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -198,6 +200,16 @@ int main(int argc, char** argv)
     // Load persisted static visibility mask (if present next to exe)
     gpu.LoadVisibilityMask(GetVisibilityMaskPath());
 
+    // 3D Point Cloud Stage (HLSL 1280x720)
+    Stage3D stage3d;
+    if (!stage3d.Initialize(d3d, shaderDir))
+    {
+        std::fprintf(stderr, "Warning: Stage3D initialization failed\n");
+    }
+
+    // Optional lazy-loaded HD Face tracker (Kinect20.Face.dll loaded only when enabled)
+    HdFaceTracker hdFace;
+
     // Spout2 DX11 senders
     SpoutOutput spout;
     if (!spout.Initialize(d3d.GetDevice()))
@@ -215,6 +227,7 @@ int main(int argc, char** argv)
     kinect.SetNeedDepthMap(settings.UsesDepthMapping());
     kinect.SetNeedColorMap(!settings.UsesDepthMapping());
     kinect.SetCameraControlSettings(settings.ToCameraControlSettings());
+    kinect.SetAudioBeamControl(settings.audioBeamManual, settings.audioBeamManualAngleDeg * 0.0174532925f);
     if (settings.autoConnect || isSmokeTest)
         kinect.Connect();
 
@@ -229,6 +242,10 @@ int main(int argc, char** argv)
     bool smokeToggleSelfTestPassed = false;
     bool smokeResSelfTestRan = false;
     bool smokeResSelfTestPassed = false;
+    bool smoke3dSelfTestPassed = false;
+    uint32_t smoke3dW = 0;
+    uint32_t smoke3dH = 0;
+    std::string smokeFloorSource;
 
     while (running)
     {
@@ -265,18 +282,29 @@ int main(int argc, char** argv)
         demand.sensors   = settings.spoutSensorsEnabled || allTiles || (isHero && settings.heroFeedIndex == 7);
         demand.hybrid    = settings.spoutHybridEnabled || allTiles || (isHero && settings.heroFeedIndex == 8);
 
-        // Keep Depth/Color coordinate maps live for the active output space (and for pixel probe on raw Color tile)
+        // Keep Depth/Color coordinate maps live for the active output space (and for pixel probe on raw Color tile / 3D stage)
+        const bool stage3dActive = (ui.GetActiveTab() == 1) ||
+                                   settings.spout3dEnabled ||
+                                   (settings.ndiEnabled && settings.ndiFeedSource == NdiFeedSource::Stage3D) ||
+                                   isSmokeTest;
         const bool needDepthMapForProbe = settings.showPixelProbe || (settings.visBrushMode != VisibilityBrushMode::Off);
         kinect.SetNeedDepthMap(settings.UsesDepthMapping() || needDepthMapForProbe);
-        kinect.SetNeedColorMap(!settings.UsesDepthMapping());
+        kinect.SetNeedColorMap(!settings.UsesDepthMapping() || stage3dActive);
 
         // Pull latest decoupled Kinect streams
         kinect.AcquireSnapshot(snapshot);
 
+        // Update optional lazy-loaded HD Face tracker (zero overhead when disabled)
+        hdFace.Update(settings.hdFaceEnabled, kinect.GetRawSensorPtr(), snapshot.bodies);
+
         // Execute HLSL depth cleanup + obs-kinect greenscreen + demand-gated multi-feed pipeline
         gpu.UpdateAndExecute(d3d, snapshot, settings, demand);
 
-        // Publish all 9 Spout2 DX11 senders (clean unregister when OFF, exact name restore when ON)
+        // Render 3D Point Cloud Stage when previewed or published
+        if (stage3dActive)
+            stage3d.Render(d3d, gpu, snapshot, hdFace.GetSnapshot(), settings);
+
+        // Publish all 10 Spout2 DX11 senders (clean unregister when OFF, exact name restore when ON)
         spout.SendFeed(SpoutFeedId::Rgba,      gpu.GetOutputRgbaTexture(),       settings.spoutRgbaEnabled);
         spout.SendFeed(SpoutFeedId::IrRgba,    gpu.GetIrRgbaTexture(),           settings.spoutIrRgbaEnabled);
         spout.SendFeed(SpoutFeedId::DepthRgba, gpu.GetDepthRgbaTexture(),        settings.spoutDepthRgbaEnabled);
@@ -286,6 +314,7 @@ int main(int argc, char** argv)
         spout.SendFeed(SpoutFeedId::Mask,      gpu.GetMaskMatteTexture(),        settings.spoutMaskEnabled);
         spout.SendFeed(SpoutFeedId::Sensors,   gpu.GetSensorsTexture(),          settings.spoutSensorsEnabled);
         spout.SendFeed(SpoutFeedId::Hybrid,    gpu.GetHybridTexture(),           settings.spoutHybridEnabled);
+        spout.SendFeed(SpoutFeedId::Stage3D,   stage3d.GetOutputTexture(),       settings.spout3dEnabled);
 
         // Publish NDI 6 async feed (BGRA8 double-buffered staging readback)
         ID3D11Texture2D* ndiTex = gpu.GetOutputRgbaTexture();
@@ -301,6 +330,9 @@ int main(int argc, char** argv)
             break;
         case NdiFeedSource::ActiveIr:
             ndiTex = gpu.GetIrRawTexture();
+            break;
+        case NdiFeedSource::Stage3D:
+            ndiTex = stage3d.GetOutputTexture();
             break;
         case NdiFeedSource::OutputLayer:
         default:
@@ -335,18 +367,25 @@ int main(int argc, char** argv)
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        StudioActions actions = ui.Render(settings, gpu, kinect, snapshot, tel, dpiScale);
+        StudioActions actions = ui.Render(settings, gpu, stage3d, hdFace.GetSnapshot(), kinect, snapshot, tel, dpiScale);
 
         if (actions.requestConnect)
             kinect.Connect();
         if (actions.requestDisconnect)
+        {
+            hdFace.Shutdown();
             kinect.Disconnect();
+        }
         if (actions.resolutionChanged)
             kinect.SetOutputResolution(settings.outputResolution);
         if (actions.cameraControlChanged)
             kinect.SetCameraControlSettings(settings.ToCameraControlSettings());
         if (actions.requestReapplyCamera)
             kinect.RequestReapplyCameraSettings();
+        if (actions.requestRansacFloor)
+            stage3d.RequestRansacRelevel();
+        if (actions.audioBeamChanged)
+            kinect.SetAudioBeamControl(settings.audioBeamManual, settings.audioBeamManualAngleDeg * 0.0174532925f);
         if (actions.requestClearVisMask)
         {
             gpu.ClearVisibilityMask();
@@ -396,6 +435,7 @@ int main(int argc, char** argv)
                     testSettings.customWidth = 960;
                     testSettings.customHeight = 540;
                     gpu.UpdateAndExecute(d3d, snapshot, testSettings, demand);
+                    stage3d.Render(d3d, gpu, snapshot, hdFace.GetSnapshot(), testSettings);
                     spout.SendFeed(SpoutFeedId::Rgba,      gpu.GetOutputRgbaTexture(),          testSettings.spoutRgbaEnabled);
                     spout.SendFeed(SpoutFeedId::IrRgba,    gpu.GetIrRgbaTexture(),              testSettings.spoutIrRgbaEnabled);
                     spout.SendFeed(SpoutFeedId::DepthRgba, gpu.GetDepthRgbaTexture(),           testSettings.spoutDepthRgbaEnabled);
@@ -406,7 +446,8 @@ int main(int argc, char** argv)
                     spout.SendFeed(SpoutFeedId::Sensors,   gpu.GetSensorsTexture(),             testSettings.spoutSensorsEnabled);
                     spout.SendFeed(SpoutFeedId::Hybrid,    gpu.GetHybridTexture(),              testSettings.spoutHybridEnabled);
 
-                    bool resOk = (gpu.GetOutputWidth() == 960 && gpu.GetOutputHeight() == 540);
+                    bool resOk = (gpu.GetOutputWidth() == 960 && gpu.GetOutputHeight() == 540 &&
+                                  stage3d.GetWidth() == 960 && stage3d.GetHeight() == 540);
                     auto checkDims = [&](SpoutFeedId id, bool enabled, uint32_t expW, uint32_t expH) {
                         if (!enabled) return;
                         auto st = spout.GetFeedStatus(id);
@@ -426,6 +467,20 @@ int main(int argc, char** argv)
                     smokeResSelfTestRan = true;
                     smokeResSelfTestPassed = resOk;
                 }
+
+                // 3D Stage self-test: activate kinect_v2_3d at active output resolution, verify sender, then restore
+                {
+                    uint32_t exp3dW = 0, exp3dH = 0;
+                    settings.GetOutputDimensions(exp3dW, exp3dH);
+                    stage3d.Render(d3d, gpu, snapshot, hdFace.GetSnapshot(), settings);
+                    spout.SendFeed(SpoutFeedId::Stage3D, stage3d.GetOutputTexture(), true);
+                    auto st3d = spout.GetFeedStatus(SpoutFeedId::Stage3D);
+                    smoke3dW = st3d.width;
+                    smoke3dH = st3d.height;
+                    smoke3dSelfTestPassed = (st3d.active && st3d.width == exp3dW && st3d.height == exp3dH);
+                    smokeFloorSource = stage3d.GetFloorSourceText();
+                    spout.SendFeed(SpoutFeedId::Stage3D, stage3d.GetOutputTexture(), settings.spout3dEnabled);
+                }
                 break;
             }
         }
@@ -441,11 +496,14 @@ int main(int argc, char** argv)
     if (!isSmokeTest)
         SaveSettings(settings);
 
-    // Deterministic teardown order: SpoutDX & NDI staging MUST release before ID3D11Device!
+    // Deterministic teardown order: SpoutDX/NDI/Stage3D release before ID3D11Device,
+    // and HdFaceTracker releases COM refs BEFORE KinectCapture::Disconnect()!
     const NdiStatus smokeNdiStatus = ndi.GetStatus();
     ndi.Shutdown();
     spout.Shutdown();
+    stage3d.Shutdown();
     gpu.Shutdown();
+    hdFace.Shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
@@ -486,7 +544,8 @@ int main(int argc, char** argv)
             settings.spoutDepthEnabled,
             settings.spoutMaskEnabled,
             settings.spoutSensorsEnabled,
-            settings.spoutHybridEnabled
+            settings.spoutHybridEnabled,
+            settings.spout3dEnabled
         };
         bool allEnabledMatch = true;
         for (int i = 0; i < SpoutOutput::kFeedCount; ++i)
@@ -500,10 +559,23 @@ int main(int argc, char** argv)
             if (smokeSpout[i].active != enabledFlags[i])
                 allEnabledMatch = false;
         }
+        std::printf("Audio Beam: frames=%llu | angle=%+.1f deg | conf=%.2f | rms=%.1f dBFS\n",
+            static_cast<unsigned long long>(snapshot.audio.frameCount),
+            snapshot.audio.beamAngleRad * 57.2957795f,
+            snapshot.audio.beamConfidence,
+            snapshot.audio.rmsDb);
+        std::printf("Floor Plane Source: %s (hasSdkPlane=%s)\n",
+            smokeFloorSource.c_str(), snapshot.hasFloorClipPlane ? "YES" : "NO");
+        std::printf("HD Face DLL in dist: %s (lazy-load=%s)\n",
+            std::filesystem::exists(GetExecutableDir() / L"Kinect20.Face.dll") ? "YES" : "NO",
+            settings.hdFaceEnabled ? "ON" : "OFF");
         std::printf("Toggle Self-Test (kinect_v2_ir_rgba OFF->ON): %s\n",
             (smokeToggleSelfTestRan && smokeToggleSelfTestPassed) ? "PASS" : "FAIL");
         std::printf("Resolution Switch Self-Test (Custom 960x540): %s\n",
             (smokeResSelfTestRan && smokeResSelfTestPassed) ? "PASS" : "FAIL");
+        std::printf("3D Stage Self-Test (kinect_v2_3d %ux%u): %s\n",
+            smoke3dW, smoke3dH,
+            smoke3dSelfTestPassed ? "PASS" : "FAIL");
 
         const bool ok = (finalD3dErrors == 0) &&
                         snapshot.isConnected &&
@@ -511,7 +583,8 @@ int main(int argc, char** argv)
                         (snapshot.colorFrameCount > 0) &&
                         allEnabledMatch &&
                         smokeToggleSelfTestPassed &&
-                        smokeResSelfTestPassed;
+                        smokeResSelfTestPassed &&
+                        smoke3dSelfTestPassed;
         std::printf("Smoke Test Result: %s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }

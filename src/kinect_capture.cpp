@@ -4,9 +4,11 @@
 #include <Windows.h>
 #include <Kinect.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace
 {
@@ -32,6 +34,16 @@ KinectCapture::KinectCapture()
     m_bodyIndex.resize(kDepthPixels, 255);
     m_depthMapRG32.resize(kColorPixels * 2, -1.0f);
     m_colorMapRG32.resize(kDepthPixels * 2, -1.0f);
+    m_cameraSpaceTableRG32.resize(kDepthPixels * 2, 0.0f);
+    for (uint32_t y = 0; y < kDepthHeight; ++y)
+    {
+        for (uint32_t x = 0; x < kDepthWidth; ++x)
+        {
+            const size_t idx = (static_cast<size_t>(y) * kDepthWidth + x) * 2;
+            m_cameraSpaceTableRG32[idx]     = (static_cast<float>(x) - 256.0f) / 365.456f;
+            m_cameraSpaceTableRG32[idx + 1] = (212.0f - static_cast<float>(y)) / 365.456f;
+        }
+    }
 }
 
 KinectCapture::~KinectCapture()
@@ -41,6 +53,8 @@ KinectCapture::~KinectCapture()
 
 void KinectCapture::ReleaseSensor()
 {
+    auto* audioBeam = static_cast<IAudioBeam*>(m_audioBeam);
+    auto* audioReader = static_cast<IAudioBeamFrameReader*>(m_audioReader);
     auto* bodyReader = static_cast<IBodyFrameReader*>(m_bodyReader);
     auto* bodyIndexReader = static_cast<IBodyIndexFrameReader*>(m_bodyIndexReader);
     auto* irReader = static_cast<IInfraredFrameReader*>(m_irReader);
@@ -49,6 +63,8 @@ void KinectCapture::ReleaseSensor()
     auto* mapper = static_cast<ICoordinateMapper*>(m_mapper);
     auto* sensor = static_cast<IKinectSensor*>(m_sensor);
 
+    SafeRelease(audioBeam);
+    SafeRelease(audioReader);
     SafeRelease(bodyReader);
     SafeRelease(bodyIndexReader);
     SafeRelease(irReader);
@@ -61,6 +77,8 @@ void KinectCapture::ReleaseSensor()
         SafeRelease(sensor);
     }
 
+    m_audioBeam = nullptr;
+    m_audioReader = nullptr;
     m_bodyReader = nullptr;
     m_bodyIndexReader = nullptr;
     m_irReader = nullptr;
@@ -108,6 +126,8 @@ bool KinectCapture::Connect()
     IInfraredFrameReader* irReader = nullptr;
     IBodyIndexFrameReader* bodyIndexReader = nullptr;
     IBodyFrameReader* bodyReader = nullptr;
+    IAudioBeamFrameReader* audioReader = nullptr;
+    IAudioBeam* audioBeam = nullptr;
 
     {
         IDepthFrameSource* src = nullptr;
@@ -149,6 +169,20 @@ bool KinectCapture::Connect()
             SafeRelease(src);
         }
     }
+    {
+        IAudioSource* src = nullptr;
+        if (SUCCEEDED(sensor->get_AudioSource(&src)) && src)
+        {
+            src->OpenReader(&audioReader);
+            IAudioBeamList* beamList = nullptr;
+            if (SUCCEEDED(src->get_AudioBeams(&beamList)) && beamList)
+            {
+                beamList->OpenAudioBeam(0, &audioBeam);
+                SafeRelease(beamList);
+            }
+            SafeRelease(src);
+        }
+    }
 
     m_sensor = sensor;
     m_mapper = mapper;
@@ -157,6 +191,8 @@ bool KinectCapture::Connect()
     m_irReader = irReader;
     m_bodyIndexReader = bodyIndexReader;
     m_bodyReader = bodyReader;
+    m_audioReader = audioReader;
+    m_audioBeam = audioBeam;
 
     if (!depthReader)
     {
@@ -182,6 +218,12 @@ bool KinectCapture::Connect()
             &KinectCapture::ColorWorkerLoop, this,
             m_colorReader, std::wstring(uniqueId));
     }
+    if (audioReader)
+    {
+        m_audioThread = std::thread(
+            &KinectCapture::AudioWorkerLoop, this,
+            m_audioReader, m_audioBeam);
+    }
 
     return true;
 }
@@ -191,6 +233,8 @@ void KinectCapture::Disconnect()
     if (!m_running.exchange(false))
         return;
 
+    if (m_audioThread.joinable())
+        m_audioThread.join();
     if (m_colorThread.joinable())
         m_colorThread.join();
     if (m_depthThread.joinable())
@@ -205,10 +249,15 @@ void KinectCapture::Disconnect()
         m_depthFps = 0.0f;
         m_trackedBodies = 0;
         m_bodies = {};
+        m_hasFloorClipPlane = false;
     }
     {
         std::lock_guard<std::mutex> lock(m_colorMutex);
         m_colorFps = 0.0f;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_audioMutex);
+        m_audio = {};
     }
     {
         std::lock_guard<std::mutex> lock(m_statusMutex);
@@ -243,6 +292,13 @@ void KinectCapture::SetCameraControlSettings(const CameraControlSettings& cfg)
 void KinectCapture::RequestReapplyCameraSettings()
 {
     m_camSettingsVersion.fetch_add(1);
+}
+
+void KinectCapture::SetAudioBeamControl(bool manualMode, float manualAngleRad)
+{
+    m_audioManualMode.store(manualMode);
+    m_audioManualAngleRad.store(std::clamp(manualAngleRad, -0.8726646f, 0.8726646f));
+    m_audioControlVersion.fetch_add(1);
 }
 
 std::string KinectCapture::GetStatusText() const
@@ -294,6 +350,8 @@ void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
         snap.depthMapRG32.resize(kColorPixels * 2, -1.0f);
     if (snap.colorMapRG32.size() != kDepthPixels * 2)
         snap.colorMapRG32.resize(kDepthPixels * 2, -1.0f);
+    if (snap.cameraSpaceTableRG32.size() != kDepthPixels * 2)
+        snap.cameraSpaceTableRG32.resize(kDepthPixels * 2, 0.0f);
 
     snap.hasNewColor = false;
     snap.hasNewDepth = false;
@@ -301,6 +359,7 @@ void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
     snap.hasNewBodyIndex = false;
     snap.hasNewDepthMap = false;
     snap.hasNewColorMap = false;
+    snap.hasNewCameraTable = false;
     snap.isConnected = m_connected.load();
 
     // 1. Color + HW telemetry (dedicated lock)
@@ -363,6 +422,24 @@ void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
             snap.colorMapSeq = m_colorMapSeq;
             snap.hasNewColorMap = true;
         }
+        if (m_cameraTableSeq != snap.cameraTableSeq)
+        {
+            snap.cameraSpaceTableRG32 = m_cameraSpaceTableRG32;
+            snap.cameraTableSeq = m_cameraTableSeq;
+            snap.hasNewCameraTable = true;
+        }
+        snap.hasFloorClipPlane = m_hasFloorClipPlane;
+        if (m_hasFloorClipPlane)
+        {
+            for (int i = 0; i < 4; ++i)
+                snap.floorClipPlane[i] = m_floorClipPlane[i];
+        }
+    }
+
+    // 3. Audio beam telemetry + waveform (dedicated lock)
+    {
+        std::lock_guard<std::mutex> lock(m_audioMutex);
+        snap.audio = m_audio;
     }
 }
 
@@ -521,8 +598,11 @@ void KinectCapture::DepthWorkerLoop(
     static_assert(sizeof(ColorSpacePoint) == sizeof(float) * 2, "ColorSpacePoint layout mismatch");
 
     bool haveDepth = false;
+    bool haveSdkCameraTable = false;
     bool lastNeedDepthMap = false;
     bool lastNeedColorMap = false;
+    auto lastCamTableTry = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    std::vector<float> localCameraTable(kDepthPixels * 2, 0.0f);
 
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint32_t winDepthCount = 0;
@@ -545,6 +625,9 @@ void KinectCapture::DepthWorkerLoop(
         bool gotBodyIndex = false;
         bool gotDepthMap = false;
         bool gotColorMap = false;
+        bool gotCameraTable = false;
+        bool gotFloorPlane = false;
+        float localFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
         int trackedBodies = -1;
         std::array<TrackedBodyData, 6> localBodies{};
 
@@ -593,6 +676,42 @@ void KinectCapture::DepthWorkerLoop(
             lastNeedColorMap = wantColorMap;
         }
 
+        // 2b. Camera-space LUT from SDK (fetched once after depth stream starts)
+        if (haveDepth && !haveSdkCameraTable)
+        {
+            const auto nowTry = std::chrono::steady_clock::now();
+            if (nowTry - lastCamTableTry >= std::chrono::seconds(1))
+            {
+                lastCamTableTry = nowTry;
+                UINT32 entryCount = 0;
+                PointF* table = nullptr;
+                if (SUCCEEDED(mapper->GetDepthFrameToCameraSpaceTable(&entryCount, &table)) &&
+                    table && entryCount == static_cast<UINT32>(kDepthPixels))
+                {
+                    bool finiteOk = false;
+                    for (size_t i = 0; i < kDepthPixels; ++i)
+                    {
+                        const float x = table[i].X;
+                        const float y = table[i].Y;
+                        localCameraTable[i * 2]     = std::isfinite(x) ? x : 0.0f;
+                        localCameraTable[i * 2 + 1] = std::isfinite(y) ? y : 0.0f;
+                        if (std::isfinite(x) && std::isfinite(y) && (std::fabs(x) > 0.01f || std::fabs(y) > 0.01f))
+                            finiteOk = true;
+                    }
+                    CoTaskMemFree(table);
+                    if (finiteOk)
+                    {
+                        haveSdkCameraTable = true;
+                        gotCameraTable = true;
+                    }
+                }
+                else if (table)
+                {
+                    CoTaskMemFree(table);
+                }
+            }
+        }
+
         // 3. Infrared frame (non-blocking)
         if (irReader)
         {
@@ -623,6 +742,21 @@ void KinectCapture::DepthWorkerLoop(
             IBodyFrame* frame = nullptr;
             if (SUCCEEDED(bodyReader->AcquireLatestFrame(&frame)) && frame)
             {
+                Vector4 fcp{};
+                if (SUCCEEDED(frame->get_FloorClipPlane(&fcp)))
+                {
+                    const float n2 = fcp.x * fcp.x + fcp.y * fcp.y + fcp.z * fcp.z;
+                    if (std::isfinite(fcp.x) && std::isfinite(fcp.y) && std::isfinite(fcp.z) &&
+                        std::isfinite(fcp.w) && n2 > 0.25f)
+                    {
+                        localFloorPlane[0] = fcp.x;
+                        localFloorPlane[1] = fcp.y;
+                        localFloorPlane[2] = fcp.z;
+                        localFloorPlane[3] = fcp.w;
+                        gotFloorPlane = true;
+                    }
+                }
+
                 IBody* bodies[BODY_COUNT]{};
                 if (SUCCEEDED(frame->GetAndRefreshBodyData(BODY_COUNT, bodies)))
                 {
@@ -729,6 +863,17 @@ void KinectCapture::DepthWorkerLoop(
                 m_colorMapRG32.swap(localColorMap);
                 ++m_colorMapSeq;
             }
+            if (gotCameraTable)
+            {
+                m_cameraSpaceTableRG32.swap(localCameraTable);
+                ++m_cameraTableSeq;
+            }
+            if (gotFloorPlane)
+            {
+                for (int i = 0; i < 4; ++i)
+                    m_floorClipPlane[i] = localFloorPlane[i];
+                m_hasFloorClipPlane = true;
+            }
             if (trackedBodies >= 0)
             {
                 m_trackedBodies = trackedBodies;
@@ -747,4 +892,143 @@ void KinectCapture::DepthWorkerLoop(
 
     if (depthEvent)
         depthReader->UnsubscribeFrameArrived(depthEvent);
+}
+
+void KinectCapture::AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr)
+{
+    auto* audioReader = static_cast<IAudioBeamFrameReader*>(audioReaderPtr);
+    auto* audioBeam = static_cast<IAudioBeam*>(audioBeamPtr);
+    if (!audioReader)
+        return;
+
+    WAITABLE_HANDLE audioEvent = 0;
+    audioReader->SubscribeFrameArrived(&audioEvent);
+
+    uint64_t appliedControlVer = 0;
+    AudioBeamSnapshot localAudio{};
+
+    while (m_running.load())
+    {
+        if (audioEvent)
+            WaitForSingleObject(reinterpret_cast<HANDLE>(audioEvent), 50);
+        else
+            Sleep(16);
+
+        if (!m_running.load())
+            break;
+
+        // Apply beam mode / manual steering when requested
+        if (audioBeam)
+        {
+            const uint64_t targetVer = m_audioControlVersion.load();
+            if (targetVer != appliedControlVer)
+            {
+                const bool manual = m_audioManualMode.load();
+                audioBeam->put_AudioBeamMode(manual ? AudioBeamMode_Manual : AudioBeamMode_Automatic);
+                if (manual)
+                {
+                    const float angle = std::clamp(m_audioManualAngleRad.load(), -0.8726646f, 0.8726646f);
+                    audioBeam->put_BeamAngle(angle);
+                }
+                appliedControlVer = targetVer;
+            }
+        }
+
+        bool updated = false;
+        IAudioBeamFrameList* frameList = nullptr;
+        if (SUCCEEDED(audioReader->AcquireLatestBeamFrames(&frameList)) && frameList)
+        {
+            IAudioBeamFrame* beamFrame = nullptr;
+            if (SUCCEEDED(frameList->OpenAudioBeamFrame(0, &beamFrame)) && beamFrame)
+            {
+                UINT32 subCount = 0;
+                if (SUCCEEDED(beamFrame->get_SubFrameCount(&subCount)))
+                {
+                    for (UINT32 s = 0; s < subCount; ++s)
+                    {
+                        IAudioBeamSubFrame* sub = nullptr;
+                        if (SUCCEEDED(beamFrame->GetSubFrame(s, &sub)) && sub)
+                        {
+                            float angle = 0.0f;
+                            float conf = 0.0f;
+                            AudioBeamMode mode = AudioBeamMode_Automatic;
+                            sub->get_BeamAngle(&angle);
+                            sub->get_BeamAngleConfidence(&conf);
+                            sub->get_AudioBeamMode(&mode);
+
+                            UINT capBytes = 0;
+                            BYTE* buf = nullptr;
+                            float sumSq = 0.0f;
+                            float peak = 0.0f;
+                            if (SUCCEEDED(sub->AccessUnderlyingBuffer(&capBytes, &buf)) && buf && capBytes >= sizeof(float))
+                            {
+                                const size_t sampleCount = static_cast<size_t>(capBytes) / sizeof(float);
+                                const float* samples = reinterpret_cast<const float*>(buf);
+
+                                for (size_t i = 0; i < sampleCount; ++i)
+                                {
+                                    const float v = std::isfinite(samples[i]) ? samples[i] : 0.0f;
+                                    sumSq += v * v;
+                                    const float av = std::fabs(v);
+                                    if (av > peak) peak = av;
+                                }
+                                const float rms = std::sqrt(sumSq / static_cast<float>(sampleCount));
+
+                                // Shift waveform ring left and append new subframe
+                                constexpr size_t W = AudioBeamSnapshot::kWaveformSamples;
+                                if (sampleCount >= W)
+                                {
+                                    std::memcpy(localAudio.waveform.data(), samples + (sampleCount - W), W * sizeof(float));
+                                }
+                                else
+                                {
+                                    std::memmove(
+                                        localAudio.waveform.data(),
+                                        localAudio.waveform.data() + sampleCount,
+                                        (W - sampleCount) * sizeof(float));
+                                    std::memcpy(
+                                        localAudio.waveform.data() + (W - sampleCount),
+                                        samples,
+                                        sampleCount * sizeof(float));
+                                }
+
+                                // Smooth decay meters slightly on quiet frames
+                                localAudio.rms = rms;
+                                localAudio.peak = peak;
+                                localAudio.rmsDb = 20.0f * std::log10(std::max(rms, 1e-5f));
+                                localAudio.peakDb = 20.0f * std::log10(std::max(peak, 1e-5f));
+                            }
+
+                            localAudio.active = true;
+                            localAudio.manualMode = (mode == AudioBeamMode_Manual);
+                            localAudio.beamAngleRad = std::isfinite(angle) ? angle : 0.0f;
+                            localAudio.beamConfidence = std::isfinite(conf) ? std::clamp(conf, 0.0f, 1.0f) : 0.0f;
+                            ++localAudio.frameCount;
+
+                            // Push to polar trail history
+                            constexpr size_t H = AudioBeamSnapshot::kHistoryCount;
+                            std::memmove(localAudio.angleHistory.data(), localAudio.angleHistory.data() + 1, (H - 1) * sizeof(float));
+                            std::memmove(localAudio.confHistory.data(), localAudio.confHistory.data() + 1, (H - 1) * sizeof(float));
+                            localAudio.angleHistory[H - 1] = localAudio.beamAngleRad;
+                            localAudio.confHistory[H - 1] = localAudio.beamConfidence;
+
+                            updated = true;
+                            SafeRelease(sub);
+                        }
+                    }
+                }
+                SafeRelease(beamFrame);
+            }
+            SafeRelease(frameList);
+        }
+
+        if (updated)
+        {
+            std::lock_guard<std::mutex> lock(m_audioMutex);
+            m_audio = localAudio;
+        }
+    }
+
+    if (audioEvent)
+        audioReader->UnsubscribeFrameArrived(audioEvent);
 }

@@ -32,6 +32,26 @@ struct TrackedBodyData
     std::array<JointPoint, kJointCount> joints{};
 };
 
+struct AudioBeamSnapshot
+{
+    static constexpr size_t kWaveformSamples = 1024;
+    static constexpr size_t kHistoryCount = 64;
+
+    bool     active = false;
+    bool     manualMode = false;
+    float    beamAngleRad = 0.0f;
+    float    beamConfidence = 0.0f;
+    float    rms = 0.0f;
+    float    peak = 0.0f;
+    float    rmsDb = -96.0f;
+    float    peakDb = -96.0f;
+    uint64_t frameCount = 0;
+
+    std::array<float, kWaveformSamples> waveform{};
+    std::array<float, kHistoryCount>    angleHistory{};
+    std::array<float, kHistoryCount>    confHistory{};
+};
+
 struct KinectFrameSnapshot
 {
     uint64_t colorSeq = 0;
@@ -40,6 +60,7 @@ struct KinectFrameSnapshot
     uint64_t bodyIndexSeq = 0;
     uint64_t depthMapSeq = 0;
     uint64_t colorMapSeq = 0;
+    uint64_t cameraTableSeq = 0;
 
     bool hasNewColor = false;
     bool hasNewDepth = false;
@@ -47,13 +68,20 @@ struct KinectFrameSnapshot
     bool hasNewBodyIndex = false;
     bool hasNewDepthMap = false;
     bool hasNewColorMap = false;
+    bool hasNewCameraTable = false;
 
-    std::vector<uint8_t>  colorBgra;    // 1920 * 1080 * 4
-    std::vector<uint16_t> depthMm;      // 512 * 424
-    std::vector<uint16_t> irData;       // 512 * 424
-    std::vector<uint8_t>  bodyIndex;    // 512 * 424
-    std::vector<float>    depthMapRG32; // 1920 * 1080 * 2 (Color -> Depth px)
-    std::vector<float>    colorMapRG32; // 512 * 424 * 2   (Depth -> Color px)
+    std::vector<uint8_t>  colorBgra;            // 1920 * 1080 * 4
+    std::vector<uint16_t> depthMm;              // 512 * 424
+    std::vector<uint16_t> irData;               // 512 * 424
+    std::vector<uint8_t>  bodyIndex;            // 512 * 424
+    std::vector<float>    depthMapRG32;         // 1920 * 1080 * 2 (Color -> Depth px)
+    std::vector<float>    colorMapRG32;         // 512 * 424 * 2   (Depth -> Color px)
+    std::vector<float>    cameraSpaceTableRG32; // 512 * 424 * 2   (Depth px -> X/Z, Y/Z)
+
+    bool  hasFloorClipPlane = false;
+    float floorClipPlane[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+
+    AudioBeamSnapshot audio{};
 
     int      trackedBodies = 0;
     std::array<TrackedBodyData, 6> bodies{};
@@ -94,6 +122,8 @@ public:
     void SetNeedColorMap(bool needed);
     void SetCameraControlSettings(const CameraControlSettings& cfg);
     void RequestReapplyCameraSettings();
+    void SetAudioBeamControl(bool manualMode, float manualAngleRad);
+    void* GetRawSensorPtr() const { return m_connected.load() ? m_sensor : nullptr; }
 
     // O(1) swap of only streams whose sequence number increased relative to `snap`
     void AcquireSnapshot(KinectFrameSnapshot& snap);
@@ -106,6 +136,7 @@ public:
 private:
     void DepthWorkerLoop(void* depthReaderPtr, void* irReaderPtr, void* bodyIndexReaderPtr, void* bodyReaderPtr, void* mapperPtr, void* sensorPtr);
     void ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId);
+    void AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr);
     void ReleaseSensor();
 
     std::atomic<bool> m_running{false};
@@ -114,11 +145,15 @@ private:
     std::atomic<bool> m_needDepthMap{true};
     std::atomic<bool> m_needColorMap{true};
     std::atomic<uint64_t> m_camSettingsVersion{1};
+    std::atomic<bool> m_audioManualMode{false};
+    std::atomic<float> m_audioManualAngleRad{0.0f};
+    std::atomic<uint64_t> m_audioControlVersion{1};
 
     std::thread m_depthThread;
     std::thread m_colorThread;
+    std::thread m_audioThread;
 
-    // Raw COM pointers owned between Connect() and Disconnect() (released after both threads join)
+    // Raw COM pointers owned between Connect() and Disconnect() (released after all threads join)
     void* m_sensor = nullptr;
     void* m_mapper = nullptr;
     void* m_depthReader = nullptr;
@@ -126,6 +161,8 @@ private:
     void* m_irReader = nullptr;
     void* m_bodyIndexReader = nullptr;
     void* m_bodyReader = nullptr;
+    void* m_audioReader = nullptr;
+    void* m_audioBeam = nullptr;
 
     mutable std::mutex m_statusMutex;
     std::string m_statusText = "Disconnected";
@@ -150,11 +187,15 @@ private:
     uint64_t m_bodyIndexSeq = 0;
     uint64_t m_depthMapSeq = 0;
     uint64_t m_colorMapSeq = 0;
+    uint64_t m_cameraTableSeq = 0;
     std::vector<uint16_t> m_depthMm;
     std::vector<uint16_t> m_irData;
     std::vector<uint8_t>  m_bodyIndex;
     std::vector<float>    m_depthMapRG32;
     std::vector<float>    m_colorMapRG32;
+    std::vector<float>    m_cameraSpaceTableRG32;
+    bool     m_hasFloorClipPlane = false;
+    float    m_floorClipPlane[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
     int      m_trackedBodies = 0;
     std::array<TrackedBodyData, 6> m_bodies{};
     bool     m_isAvailable = false;
@@ -162,4 +203,8 @@ private:
     uint64_t m_depthFrameCount = 0;
     uint64_t m_irFrameCount = 0;
     uint64_t m_bodyIndexFrameCount = 0;
+
+    // Dedicated Audio Beam mutex + snapshot
+    mutable std::mutex m_audioMutex;
+    AudioBeamSnapshot m_audio{};
 };

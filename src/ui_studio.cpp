@@ -589,6 +589,8 @@ void StudioUI::DrawFeedTile(
 StudioActions StudioUI::Render(
     AppSettings& settings,
     GpuPipeline& gpu,
+    Stage3D& stage3d,
+    const HdFaceSnapshot& hdFace,
     const KinectCapture& kinect,
     const KinectFrameSnapshot& snapshot,
     const StudioTelemetry& tel,
@@ -613,6 +615,7 @@ StudioActions StudioUI::Render(
     {
         if (ImGui::BeginTabItem("Live Studio"))
         {
+            m_activeTab = 0;
             ImGui::SameLine();
             int activeSpoutCount = 0;
             for (const auto& st : tel.spoutStatus)
@@ -778,6 +781,10 @@ StudioActions StudioUI::Render(
                         DrawSpoutRow("kinect_v2_color", &settings.spoutColorEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Color)]);
                         DrawSpoutRow("kinect_v2_ir",    &settings.spoutIrEnabled,    tel.spoutStatus[static_cast<int>(SpoutFeedId::Ir)]);
                         DrawSpoutRow("kinect_v2_depth", &settings.spoutDepthEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Depth)]);
+
+                        ImGui::Separator();
+                        ImGui::TextDisabled("3D Point Cloud Stage (%ux%u):", gpu.GetOutputWidth(), gpu.GetOutputHeight());
+                        DrawSpoutRow("kinect_v2_3d",    &settings.spout3dEnabled,    tel.spoutStatus[static_cast<int>(SpoutFeedId::Stage3D)]);
                         ImGui::TreePop();
                     }
                 }
@@ -804,7 +811,7 @@ StudioActions StudioUI::Render(
                             ImGui::TextDisabled("OFF");
                         }
 
-                        const char* ndiFeeds[] = { "Output Layer", "Color (1080p)", "Depth (512x424)", "Active IR (512x424)" };
+                        const char* ndiFeeds[] = { "Output Layer", "Color (1080p)", "Depth (512x424)", "Active IR (512x424)", "3D Stage" };
                         int ndiIdx = static_cast<int>(settings.ndiFeedSource);
                         if (ImGui::Combo("NDI Feed", &ndiIdx, ndiFeeds, IM_ARRAYSIZE(ndiFeeds)))
                             settings.ndiFeedSource = static_cast<NdiFeedSource>(ndiIdx);
@@ -1154,6 +1161,340 @@ StudioActions StudioUI::Render(
             }
             ImGui::EndChild();
 
+            ImGui::EndTabItem();
+        }
+
+        // ==================== TAB 2: 3D STUDIO ====================
+        if (ImGui::BeginTabItem("3D Studio"))
+        {
+            m_activeTab = 1;
+            const float sidebarW = 355.0f * dpiScale;
+            const ImVec2 bodyAvail = ImGui::GetContentRegionAvail();
+
+            ImGui::BeginChild("##Stage3DSidebar", ImVec2(sidebarW, bodyAvail.y), ImGuiChildFlags_Borders);
+            {
+                if (ImGui::CollapsingHeader("3D Output (kinect_v2_3d)", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    DrawSpoutRow("kinect_v2_3d", &settings.spout3dEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Stage3D)]);
+                    if (ImGui::SmallButton("Route NDI 6 to 3D Stage"))
+                    {
+                        settings.ndiFeedSource = NdiFeedSource::Stage3D;
+                        settings.ndiEnabled = true;
+                    }
+                    ImGui::TextDisabled("Left-drag: Orbit | Right-drag: Pan | Wheel: Zoom");
+                }
+
+                if (ImGui::CollapsingHeader("Camera & Presets", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    const float bw = 60.0f * dpiScale;
+                    if (ImGui::Button("Front", ImVec2(bw, 0))) { settings.cam3dYawDeg = 0.0f; settings.cam3dPitchDeg = 12.0f; settings.cam3dDistance = 3.2f; settings.cam3dTarget[0] = 0.0f; settings.cam3dTarget[1] = 0.9f; settings.cam3dTarget[2] = 2.0f; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Side", ImVec2(bw, 0)))  { settings.cam3dYawDeg = 90.0f; settings.cam3dPitchDeg = 10.0f; settings.cam3dDistance = 3.4f; settings.cam3dTarget[0] = 0.0f; settings.cam3dTarget[1] = 0.9f; settings.cam3dTarget[2] = 2.0f; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Top", ImVec2(bw, 0)))   { settings.cam3dYawDeg = 0.0f; settings.cam3dPitchDeg = 82.0f; settings.cam3dDistance = 4.6f; settings.cam3dTarget[0] = 0.0f; settings.cam3dTarget[1] = 0.5f; settings.cam3dTarget[2] = 2.2f; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("POV", ImVec2(bw, 0)))   { settings.cam3dYawDeg = 0.0f; settings.cam3dPitchDeg = 0.0f; settings.cam3dDistance = 0.35f; settings.cam3dTarget[0] = 0.0f; settings.cam3dTarget[1] = 0.9f; settings.cam3dTarget[2] = 0.35f; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reset", ImVec2(bw, 0))) { settings.cam3dYawDeg = 0.0f; settings.cam3dPitchDeg = 14.0f; settings.cam3dDistance = 3.2f; settings.cam3dTarget[0] = 0.0f; settings.cam3dTarget[1] = 0.9f; settings.cam3dTarget[2] = 2.0f; }
+
+                    ImGui::SliderFloat("Yaw", &settings.cam3dYawDeg, -180.0f, 180.0f, "%.1f deg");
+                    ImGui::SliderFloat("Pitch", &settings.cam3dPitchDeg, -89.0f, 89.0f, "%.1f deg");
+                    ImGui::SliderFloat("Distance", &settings.cam3dDistance, 0.3f, 12.0f, "%.2f m");
+                }
+
+                if (ImGui::CollapsingHeader("Point Cloud", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    const char* strides[] = { "Full (217k pts)", "Fast (54k pts)", "Light (24k pts)" };
+                    int sIdx = std::clamp(settings.stage3dStride - 1, 0, 2);
+                    if (ImGui::Combo("Density", &sIdx, strides, IM_ARRAYSIZE(strides)))
+                        settings.stage3dStride = sIdx + 1;
+
+                    ImGui::SliderFloat("Point Size", &settings.stage3dPointSizeMm, 2.0f, 24.0f, "%.1f mm");
+                    ImGui::Checkbox("Shaded Sphere Impostors", &settings.stage3dSphereImpostor);
+
+                    const char* cModes[] = { "Live RGB", "Active IR", "Depth Gradient", "Body Color" };
+                    int cIdx = static_cast<int>(settings.stage3dColorMode);
+                    if (ImGui::Combo("Color Mode", &cIdx, cModes, IM_ARRAYSIZE(cModes)))
+                        settings.stage3dColorMode = static_cast<PointColorMode>(cIdx);
+
+                    ImGui::Checkbox("Foreground Bodies Only", &settings.stage3dForegroundOnly);
+                }
+
+                if (ImGui::CollapsingHeader("4-DOF Floor Leveling", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    ImGui::Checkbox("Enable Floor Leveling", &settings.stage3dFloorLevelEnabled);
+                    ImGui::Checkbox("Prefer SDK FloorClipPlane", &settings.stage3dUseSdkFloor);
+                    ImGui::TextDisabled("Active source: %s", stage3d.GetFloorSourceText().c_str());
+                    if (ImGui::Button("Auto-Level (RANSAC)", ImVec2(170.0f * dpiScale, 0)))
+                        actions.requestRansacFloor = true;
+                    ImGui::SliderFloat("Height Trim", &settings.stage3dFloorHeightTrim, -1.0f, 1.0f, "%+.3f m");
+                    ImGui::SliderFloat("Yaw Trim", &settings.stage3dFloorYawTrimDeg, -180.0f, 180.0f, "%+.1f deg");
+                }
+
+                if (ImGui::CollapsingHeader("3D Gizmos", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    ImGui::Checkbox("Floor Grid (6x6 m)", &settings.stage3dGizmoGrid);
+                    ImGui::Checkbox("Sensor Frustum", &settings.stage3dGizmoFrustum);
+                    ImGui::Checkbox("3D Skeletons (6-body)", &settings.stage3dGizmoSkeleton);
+                    ImGui::Checkbox("Mic Beam Field", &settings.stage3dGizmoMicField);
+                    ImGui::Checkbox("HD Face Mesh", &settings.stage3dGizmoHdFace);
+                    ImGui::Separator();
+                    ImGui::Checkbox("Include Gizmos in Spout / NDI", &settings.stage3dOutputGizmos);
+                    ImGui::TextDisabled("Off = preview only (clean Spout/NDI output)");
+                }
+
+                if (ImGui::CollapsingHeader("HD Face (Lazy Kinect20.Face.dll)"))
+                {
+                    if (ImGui::Checkbox("Enable HD Face Tracking", &settings.hdFaceEnabled))
+                        actions.hdFaceChanged = true;
+                    ImGui::TextColored(
+                        hdFace.faceTracked ? ImVec4(0.24f, 0.90f, 0.50f, 1.0f) : ImVec4(0.70f, 0.78f, 0.85f, 1.0f),
+                        "%s", hdFace.statusText.c_str());
+                    if (hdFace.faceTracked)
+                    {
+                        ImGui::Text("Head: Y %+.1f | P %+.1f | R %+.1f deg", hdFace.yawDeg, hdFace.pitchDeg, hdFace.rollDeg);
+                        ImGui::ProgressBar(hdFace.jawOpen, ImVec2(-1, 0), "Jaw Open");
+                        ImGui::ProgressBar(hdFace.mouthSmile, ImVec2(-1, 0), "Smile");
+                        ImGui::ProgressBar(hdFace.leftEyeClosed, ImVec2(-1, 0), "L Eye Closed");
+                        ImGui::ProgressBar(hdFace.rightEyeClosed, ImVec2(-1, 0), "R Eye Closed");
+                    }
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+
+            ImGui::BeginChild("##Stage3DViewport", ImVec2(0, bodyAvail.y), false, ImGuiWindowFlags_NoScrollbar);
+            {
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                const uint32_t w3d = std::max(1u, stage3d.GetWidth());
+                const uint32_t h3d = std::max(1u, stage3d.GetHeight());
+                const float aspect = static_cast<float>(w3d) / static_cast<float>(h3d);
+                float drawW = avail.x;
+                float drawH = drawW / aspect;
+                if (drawH > avail.y)
+                {
+                    drawH = avail.y;
+                    drawW = drawH * aspect;
+                }
+                const ImVec2 pos = ImGui::GetCursorScreenPos();
+                const ImVec2 imgMin(pos.x + (avail.x - drawW) * 0.5f, pos.y + (avail.y - drawH) * 0.5f);
+                const ImVec2 imgMax(imgMin.x + drawW, imgMin.y + drawH);
+
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(pos, ImVec2(pos.x + avail.x, pos.y + avail.y), IM_COL32(10, 12, 16, 255));
+                if (auto* srv = stage3d.GetPreviewSRV())
+                {
+                    dl->AddImage(reinterpret_cast<ImTextureID>(srv), imgMin, imgMax);
+                }
+                dl->AddRect(imgMin, imgMax, IM_COL32(55, 85, 105, 160));
+
+                // Interactive Orbit / Pan / Zoom
+                ImGui::SetCursorScreenPos(imgMin);
+                ImGui::InvisibleButton("##OrbitPad", ImVec2(std::max(1.0f, drawW), std::max(1.0f, drawH)),
+                    ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+                if (ImGui::IsItemActive())
+                {
+                    const ImVec2 delta = ImGui::GetIO().MouseDelta;
+                    if (ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+                    {
+                        settings.cam3dYawDeg += delta.x * 0.35f;
+                        settings.cam3dPitchDeg = std::clamp(settings.cam3dPitchDeg + delta.y * 0.35f, -89.0f, 89.0f);
+                    }
+                    else if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))
+                    {
+                        const float panScale = settings.cam3dDistance * 0.0018f;
+                        const float yawRad = settings.cam3dYawDeg * 0.0174532925f;
+                        const float rx = std::cos(yawRad);
+                        const float rz = std::sin(yawRad);
+                        settings.cam3dTarget[0] -= delta.x * panScale * rx;
+                        settings.cam3dTarget[2] -= delta.x * panScale * rz;
+                        settings.cam3dTarget[1] += delta.y * panScale;
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                {
+                    const float wheel = ImGui::GetIO().MouseWheel;
+                    if (std::fabs(wheel) > 0.01f)
+                        settings.cam3dDistance = std::clamp(settings.cam3dDistance * std::pow(0.88f, wheel), 0.3f, 16.0f);
+                }
+
+                // Corner badge
+                const bool live3d = tel.spoutStatus[static_cast<int>(SpoutFeedId::Stage3D)].active;
+                char badge[96];
+                std::snprintf(badge, sizeof(badge), "kinect_v2_3d  %ux%u  [%s]",
+                    w3d, h3d, live3d ? "LIVE" : "PREVIEW");
+                const ImVec2 tsz = ImGui::CalcTextSize(badge);
+                const ImVec2 pMin(imgMin.x + 8.0f * dpiScale, imgMin.y + 8.0f * dpiScale);
+                const ImVec2 pMax(pMin.x + tsz.x + 14.0f * dpiScale, pMin.y + tsz.y + 8.0f * dpiScale);
+                dl->AddRectFilled(pMin, pMax, IM_COL32(10, 14, 20, 215), 4.0f * dpiScale);
+                dl->AddRect(pMin, pMax, live3d ? IM_COL32(55, 215, 125, 185) : IM_COL32(60, 175, 205, 140), 4.0f * dpiScale);
+                dl->AddText(ImVec2(pMin.x + 7.0f * dpiScale, pMin.y + 4.0f * dpiScale), IM_COL32(232, 244, 250, 255), badge);
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        // ==================== TAB 3: AUDIO & BEAM ====================
+        if (ImGui::BeginTabItem("Audio & Beam"))
+        {
+            m_activeTab = 2;
+            const auto& aud = snapshot.audio;
+            const float beamDeg = aud.beamAngleRad * 57.2957795f;
+            const float sidebarW = 355.0f * dpiScale;
+            const ImVec2 bodyAvail = ImGui::GetContentRegionAvail();
+
+            ImGui::BeginChild("##AudioSidebar", ImVec2(sidebarW, bodyAvail.y), ImGuiChildFlags_Borders);
+            {
+                if (ImGui::CollapsingHeader("Kinect v2 Beam Steering", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    if (ImGui::RadioButton("Automatic Steering", !settings.audioBeamManual))
+                    {
+                        settings.audioBeamManual = false;
+                        actions.audioBeamChanged = true;
+                    }
+                    if (ImGui::RadioButton("Manual Steering", settings.audioBeamManual))
+                    {
+                        settings.audioBeamManual = true;
+                        actions.audioBeamChanged = true;
+                    }
+
+                    ImGui::BeginDisabled(!settings.audioBeamManual);
+                    if (ImGui::SliderFloat("Beam Angle", &settings.audioBeamManualAngleDeg, -50.0f, 50.0f, "%+.1f deg"))
+                        actions.audioBeamChanged = true;
+
+                    const float presets[] = { -40.0f, -20.0f, 0.0f, 20.0f, 40.0f };
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        if (i > 0) ImGui::SameLine();
+                        char lbl[16];
+                        std::snprintf(lbl, sizeof(lbl), "%+.0f", presets[i]);
+                        if (ImGui::SmallButton(lbl))
+                        {
+                            settings.audioBeamManualAngleDeg = presets[i];
+                            actions.audioBeamChanged = true;
+                        }
+                    }
+                    ImGui::EndDisabled();
+                }
+
+                if (ImGui::CollapsingHeader("Live Meters & Telemetry", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    ImGui::TextColored(
+                        aud.active ? ImVec4(0.24f, 0.90f, 0.50f, 1.0f) : ImVec4(0.95f, 0.68f, 0.28f, 1.0f),
+                        "Status: %s", aud.active ? "ACTIVE (16 kHz Float PCM)" : "Waiting for audio frames...");
+                    ImGui::Text("Mode: %s", aud.manualMode ? "Manual" : "Automatic");
+                    ImGui::Text("Beam Angle: %+.1f deg", beamDeg);
+                    ImGui::ProgressBar(aud.beamConfidence, ImVec2(-1, 0), "Confidence");
+
+                    const float rmsNorm = std::clamp((aud.rmsDb + 72.0f) / 72.0f, 0.0f, 1.0f);
+                    const float pkNorm  = std::clamp((aud.peakDb + 72.0f) / 72.0f, 0.0f, 1.0f);
+                    char rmsTxt[32], pkTxt[32];
+                    std::snprintf(rmsTxt, sizeof(rmsTxt), "RMS  %.1f dBFS", aud.rmsDb);
+                    std::snprintf(pkTxt, sizeof(pkTxt),   "Peak %.1f dBFS", aud.peakDb);
+                    ImGui::ProgressBar(rmsNorm, ImVec2(-1, 0), rmsTxt);
+                    ImGui::ProgressBar(pkNorm,  ImVec2(-1, 0), pkTxt);
+                    ImGui::TextDisabled("Subframes received: %llu", static_cast<unsigned long long>(aud.frameCount));
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+
+            ImGui::BeginChild("##AudioPlots", ImVec2(0, bodyAvail.y), false, ImGuiWindowFlags_NoScrollbar);
+            {
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                const ImVec2 rMin = ImGui::GetCursorScreenPos();
+                if (avail.x > 10.0f && avail.y > 10.0f)
+                {
+                const float radarH = avail.y * 0.58f;
+                const float waveH  = std::max(80.0f, avail.y - radarH - 10.0f * dpiScale);
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+
+                // Top: Polar Beam Radar
+                const ImVec2 rMax(rMin.x + avail.x, rMin.y + radarH);
+                dl->AddRectFilled(rMin, rMax, IM_COL32(12, 16, 22, 255), 6.0f * dpiScale);
+                dl->AddRect(rMin, rMax, IM_COL32(55, 82, 98, 160), 6.0f * dpiScale);
+
+                const ImVec2 origin(rMin.x + avail.x * 0.5f, rMax.y - 34.0f * dpiScale);
+                const float radius = std::max(40.0f, std::min(avail.x * 0.42f, radarH - 58.0f * dpiScale));
+
+                // Radial rings
+                for (int ri = 1; ri <= 4; ++ri)
+                {
+                    const float rr = radius * (static_cast<float>(ri) / 4.0f);
+                    dl->PathArcTo(origin, rr, -3.1415926f * 0.5f - 0.87266f, -3.1415926f * 0.5f + 0.87266f, 40);
+                    dl->PathStroke(IM_COL32(45, 78, 96, 130), 0, 1.0f);
+                }
+                // Angle spokes every 10 deg
+                for (int deg = -50; deg <= 50; deg += 10)
+                {
+                    const float a = -3.1415926f * 0.5f + static_cast<float>(deg) * 0.0174532925f;
+                    const ImVec2 tip(origin.x + std::cos(a) * radius, origin.y + std::sin(a) * radius);
+                    dl->AddLine(origin, tip, IM_COL32(48, 82, 102, (deg == 0) ? 185 : 95), (deg == 0) ? 1.5f : 1.0f);
+                    if (deg % 20 == 0 || deg == -50 || deg == 50)
+                    {
+                        char dTxt[12];
+                        std::snprintf(dTxt, sizeof(dTxt), "%+d\xC2\xB0", deg);
+                        const ImVec2 lt(origin.x + std::cos(a) * (radius + 14.0f * dpiScale), origin.y + std::sin(a) * (radius + 14.0f * dpiScale));
+                        const ImVec2 sz = ImGui::CalcTextSize(dTxt);
+                        dl->AddText(ImVec2(lt.x - sz.x * 0.5f, lt.y - sz.y * 0.5f), IM_COL32(150, 185, 200, 210), dTxt);
+                    }
+                }
+
+                // Fading angle history trail
+                constexpr size_t H = AudioBeamSnapshot::kHistoryCount;
+                for (size_t i = 0; i < H; ++i)
+                {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(H);
+                    const float a = -3.1415926f * 0.5f + aud.angleHistory[i];
+                    const float dist = radius * (0.25f + 0.72f * aud.confHistory[i]);
+                    const ImVec2 pt(origin.x + std::cos(a) * dist, origin.y + std::sin(a) * dist);
+                    dl->AddCircleFilled(pt, (2.0f + 2.5f * t) * dpiScale, IM_COL32(250, 195, 65, static_cast<int>(t * 130.0f)));
+                }
+
+                // Active beam cone
+                if (aud.active)
+                {
+                    const float centerA = -3.1415926f * 0.5f + aud.beamAngleRad;
+                    const float halfSpread = 0.085f;
+                    const float coneLen = radius * (0.30f + 0.70f * aud.beamConfidence);
+                    dl->PathLineTo(origin);
+                    dl->PathArcTo(origin, coneLen, centerA - halfSpread, centerA + halfSpread, 14);
+                    dl->PathFillConvex(IM_COL32(255, 198, 52, 72));
+                    const ImVec2 needleTip(origin.x + std::cos(centerA) * coneLen, origin.y + std::sin(centerA) * coneLen);
+                    dl->AddLine(origin, needleTip, IM_COL32(255, 224, 90, 245), 2.5f * dpiScale);
+                    dl->AddCircleFilled(needleTip, 5.0f * dpiScale, IM_COL32(255, 232, 120, 255));
+                }
+                dl->AddCircleFilled(origin, 6.0f * dpiScale, IM_COL32(60, 210, 235, 255));
+                dl->AddText(ImVec2(rMin.x + 12.0f * dpiScale, rMin.y + 8.0f * dpiScale), IM_COL32(205, 228, 240, 235), "Polar Beam Radar (-50 deg .. +50 deg)");
+
+                // Bottom: 16 kHz PCM Waveform
+                const ImVec2 wMin(rMin.x, rMax.y + 10.0f * dpiScale);
+                const ImVec2 wMax(wMin.x + avail.x, wMin.y + waveH);
+                dl->AddRectFilled(wMin, wMax, IM_COL32(10, 14, 18, 255), 6.0f * dpiScale);
+                dl->AddRect(wMin, wMax, IM_COL32(55, 82, 98, 160), 6.0f * dpiScale);
+
+                const float midY = (wMin.y + wMax.y) * 0.5f;
+                const float amp = (waveH * 0.42f);
+                dl->AddLine(ImVec2(wMin.x + 4, midY), ImVec2(wMax.x - 4, midY), IM_COL32(55, 82, 98, 140), 1.0f);
+
+                constexpr size_t W = AudioBeamSnapshot::kWaveformSamples;
+                const float plotW = wMax.x - wMin.x - 8.0f;
+                ImVec2 prev(wMin.x + 4.0f, midY - std::clamp(aud.waveform[0], -1.0f, 1.0f) * amp);
+                for (size_t i = 1; i < W; i += 2)
+                {
+                    const float fx = static_cast<float>(i) / static_cast<float>(W - 1);
+                    const float s = std::clamp(aud.waveform[i] * 2.5f, -1.0f, 1.0f); // mild visual boost
+                    const ImVec2 cur(wMin.x + 4.0f + fx * plotW, midY - s * amp);
+                    dl->AddLine(prev, cur, IM_COL32(60, 215, 238, 230), 1.5f);
+                    prev = cur;
+                }
+                dl->AddText(ImVec2(wMin.x + 12.0f * dpiScale, wMin.y + 8.0f * dpiScale), IM_COL32(205, 228, 240, 235), "16 kHz PCM Waveform (Last 1024 samples, 2.5x display gain)");
+                }
+                ImGui::Dummy(ImVec2(std::max(1.0f, avail.x), std::max(1.0f, avail.y)));
+            }
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

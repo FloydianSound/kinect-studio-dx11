@@ -1,10 +1,12 @@
 #pragma once
 
 #include "gpu_pipeline.h"
+#include "hd_face_tracker.h"
 #include "kinect_capture.h"
 #include "ndi_output.h"
 #include "settings.h"
 #include "spout_output.h"
+#include "stage_3d.h"
 
 #include <imgui.h>
 
@@ -42,6 +44,9 @@ struct StudioActions
     bool requestReapplyCamera = false;
     bool requestClearVisMask = false;
     bool requestSaveVisMask = false;
+    bool requestRansacFloor = false;
+    bool audioBeamChanged = false;
+    bool hdFaceChanged = false;
 };
 
 enum class TileCoordSpace : int
@@ -58,10 +63,14 @@ public:
     StudioActions Render(
         AppSettings& settings,
         GpuPipeline& gpu,
+        Stage3D& stage3d,
+        const HdFaceSnapshot& hdFace,
         const KinectCapture& kinect,
         const KinectFrameSnapshot& snapshot,
         const StudioTelemetry& telemetry,
         float dpiScale);
+
+    int GetActiveTab() const { return m_activeTab; }
 
 private:
     bool DrawDualRangeSlider(
@@ -97,4 +106,5 @@ private:
     int m_customDraftW = 1280;
     int m_customDraftH = 720;
     bool m_wasPainting = false;
+    int m_activeTab = 0; // 0=Live Studio, 1=3D Studio, 2=Audio & Beam
 };
