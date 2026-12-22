@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <dwmapi.h>
 #include <psapi.h>
+#include <shellapi.h>
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -14,6 +15,7 @@
 #include <string>
 
 #include "d3d11_context.h"
+#include "fusion_scanner.h"
 #include "gpu_pipeline.h"
 #include "hd_face_tracker.h"
 #include "kinect_capture.h"
@@ -210,6 +212,9 @@ int main(int argc, char** argv)
     // Optional lazy-loaded HD Face tracker (Kinect20.Face.dll loaded only when enabled)
     HdFaceTracker hdFace;
 
+    // Optional lazy-loaded Kinect Fusion 3D Scanner (Kinect20.Fusion.dll loaded only when started)
+    FusionScanner fusion;
+
     // Spout2 DX11 senders
     SpoutOutput spout;
     if (!spout.Initialize(d3d.GetDevice()))
@@ -297,6 +302,10 @@ int main(int argc, char** argv)
         // Update optional lazy-loaded HD Face tracker (zero overhead when disabled)
         hdFace.Update(settings.hdFaceEnabled, kinect.GetRawSensorPtr(), snapshot.bodies);
 
+        // Update optional lazy-loaded Kinect Fusion scanner (zero overhead when inactive)
+        if (fusion.IsActive())
+            fusion.Update(d3d.GetDevice(), d3d.GetContext(), snapshot, settings);
+
         // Execute HLSL depth cleanup + obs-kinect greenscreen + demand-gated multi-feed pipeline
         gpu.UpdateAndExecute(d3d, snapshot, settings, demand);
 
@@ -367,7 +376,7 @@ int main(int argc, char** argv)
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        StudioActions actions = ui.Render(settings, gpu, stage3d, hdFace.GetSnapshot(), kinect, snapshot, tel, dpiScale);
+        StudioActions actions = ui.Render(settings, gpu, stage3d, hdFace.GetSnapshot(), fusion.GetSnapshot(), fusion.GetPreviewSRV(), kinect, snapshot, tel, dpiScale);
 
         if (actions.requestConnect)
             kinect.Connect();
@@ -386,6 +395,47 @@ int main(int argc, char** argv)
             stage3d.RequestRansacRelevel();
         if (actions.audioBeamChanged)
             kinect.SetAudioBeamControl(settings.audioBeamManual, settings.audioBeamManualAngleDeg * 0.0174532925f);
+        if (actions.requestFusionStart)
+        {
+            fusion.Start(
+                settings.fusionUseGpuAmp,
+                settings.fusionVoxelsPerMeter,
+                static_cast<uint32_t>(settings.fusionVoxelCount),
+                settings.fusionMinDepthM,
+                settings.fusionMaxDepthM);
+        }
+        if (actions.requestFusionStop)
+            fusion.Stop();
+        if (actions.requestFusionReset)
+            fusion.Reset();
+        if (actions.requestFusionTogglePause)
+            fusion.SetPaused(!fusion.GetSnapshot().paused);
+        if (actions.requestFusionExportPly || actions.requestFusionExportObj)
+        {
+            const auto scansDir = GetExecutableDir() / L"scans";
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            wchar_t fname[96];
+            std::swprintf(
+                fname,
+                96,
+                L"fusion_%04u%02u%02u_%02u%02u%02u.%s",
+                st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond,
+                actions.requestFusionExportPly ? L"ply" : L"obj");
+            const auto outPath = scansDir / fname;
+            if (actions.requestFusionExportPly)
+                fusion.ExportPly(outPath);
+            else
+                fusion.ExportObj(outPath);
+        }
+        if (actions.requestFusionOpenScans)
+        {
+            const auto scansDir = GetExecutableDir() / L"scans";
+            std::error_code ec;
+            std::filesystem::create_directories(scansDir, ec);
+            ShellExecuteW(hwnd, L"open", scansDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
         if (actions.requestClearVisMask)
         {
             gpu.ClearVisibilityMask();
@@ -503,6 +553,7 @@ int main(int argc, char** argv)
     spout.Shutdown();
     stage3d.Shutdown();
     gpu.Shutdown();
+    fusion.Shutdown();
     hdFace.Shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
@@ -569,6 +620,9 @@ int main(int argc, char** argv)
         std::printf("HD Face DLL in dist: %s (lazy-load=%s)\n",
             std::filesystem::exists(GetExecutableDir() / L"Kinect20.Face.dll") ? "YES" : "NO",
             settings.hdFaceEnabled ? "ON" : "OFF");
+        std::printf("Fusion DLL in dist: %s (lazy-load=%s)\n",
+            std::filesystem::exists(GetExecutableDir() / L"Kinect20.Fusion.dll") ? "YES" : "NO",
+            fusion.GetSnapshot().dllLoaded ? "ON" : "OFF");
         std::printf("Toggle Self-Test (kinect_v2_ir_rgba OFF->ON): %s\n",
             (smokeToggleSelfTestRan && smokeToggleSelfTestPassed) ? "PASS" : "FAIL");
         std::printf("Resolution Switch Self-Test (Custom 960x540): %s\n",

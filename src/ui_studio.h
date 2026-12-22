@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fusion_scanner.h"
 #include "gpu_pipeline.h"
 #include "hd_face_tracker.h"
 #include "kinect_capture.h"
@@ -47,6 +48,13 @@ struct StudioActions
     bool requestRansacFloor = false;
     bool audioBeamChanged = false;
     bool hdFaceChanged = false;
+    bool requestFusionStart = false;
+    bool requestFusionStop = false;
+    bool requestFusionReset = false;
+    bool requestFusionTogglePause = false;
+    bool requestFusionExportPly = false;
+    bool requestFusionExportObj = false;
+    bool requestFusionOpenScans = false;
 };
 
 enum class TileCoordSpace : int
@@ -65,6 +73,8 @@ public:
         GpuPipeline& gpu,
         Stage3D& stage3d,
         const HdFaceSnapshot& hdFace,
+        const FusionSnapshot& fusion,
+        ID3D11ShaderResourceView* fusionPreviewSrv,
         const KinectCapture& kinect,
         const KinectFrameSnapshot& snapshot,
         const StudioTelemetry& telemetry,
@@ -106,5 +116,5 @@ private:
     int m_customDraftW = 1280;
     int m_customDraftH = 720;
     bool m_wasPainting = false;
-    int m_activeTab = 0; // 0=Live Studio, 1=3D Studio, 2=Audio & Beam
+    int m_activeTab = 0; // 0=Live Studio, 1=3D Studio, 2=Audio & Beam, 3=Fusion Scanner
 };

@@ -193,6 +193,13 @@ bool LoadSettings(AppSettings& s)
         s.audioBeamManualAngleDeg = std::clamp(j.value("audioBeamManualAngleDeg", s.audioBeamManualAngleDeg), -50.0f, 50.0f);
         s.hdFaceEnabled = j.value("hdFaceEnabled", s.hdFaceEnabled);
 
+        s.fusionUseGpuAmp = j.value("fusionUseGpuAmp", s.fusionUseGpuAmp);
+        s.fusionVoxelsPerMeter = std::clamp(j.value("fusionVoxelsPerMeter", s.fusionVoxelsPerMeter), 64.0f, 256.0f);
+        s.fusionVoxelCount = std::clamp(j.value("fusionVoxelCount", s.fusionVoxelCount), 128, 512);
+        s.fusionVoxelCount = (s.fusionVoxelCount / 32) * 32;
+        s.fusionMinDepthM = std::clamp(j.value("fusionMinDepthM", s.fusionMinDepthM), 0.35f, 4.0f);
+        s.fusionMaxDepthM = std::clamp(j.value("fusionMaxDepthM", s.fusionMaxDepthM), s.fusionMinDepthM + 0.25f, 8.0f);
+
         s.ClampDepthRangeToMode();
         return true;
     }
@@ -296,7 +303,12 @@ bool SaveSettings(const AppSettings& s)
         {"stage3dOutputGizmos", s.stage3dOutputGizmos},
         {"audioBeamManual", s.audioBeamManual},
         {"audioBeamManualAngleDeg", s.audioBeamManualAngleDeg},
-        {"hdFaceEnabled", s.hdFaceEnabled}
+        {"hdFaceEnabled", s.hdFaceEnabled},
+        {"fusionUseGpuAmp", s.fusionUseGpuAmp},
+        {"fusionVoxelsPerMeter", s.fusionVoxelsPerMeter},
+        {"fusionVoxelCount", s.fusionVoxelCount},
+        {"fusionMinDepthM", s.fusionMinDepthM},
+        {"fusionMaxDepthM", s.fusionMaxDepthM}
     };
 
     try

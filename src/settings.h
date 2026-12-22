@@ -254,6 +254,13 @@ struct AppSettings
     // Phase 3: Optional lazy-loaded HD Face (Kinect20.Face.dll)
     bool  hdFaceEnabled = false;
 
+    // Phase 4: Optional lazy-loaded Kinect Fusion 3D Scanner (Kinect20.Fusion.dll)
+    bool  fusionUseGpuAmp = true;
+    float fusionVoxelsPerMeter = 128.0f;           // 64..256
+    int   fusionVoxelCount = 384;                  // 256 / 384 / 512
+    float fusionMinDepthM = 0.5f;                  // 0.35..4.0 m
+    float fusionMaxDepthM = 4.5f;                  // 1.0..8.0 m
+
     void ClampDepthRangeToMode();
     float MinAllowedDepthMm() const { return extendedDepthRange ? 350.0f : 500.0f; }
     float MaxAllowedDepthMm() const { return extendedDepthRange ? 8000.0f : 4500.0f; }

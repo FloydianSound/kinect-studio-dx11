@@ -591,6 +591,8 @@ StudioActions StudioUI::Render(
     GpuPipeline& gpu,
     Stage3D& stage3d,
     const HdFaceSnapshot& hdFace,
+    const FusionSnapshot& fusion,
+    ID3D11ShaderResourceView* fusionPreviewSrv,
     const KinectCapture& kinect,
     const KinectFrameSnapshot& snapshot,
     const StudioTelemetry& tel,
@@ -1493,6 +1495,131 @@ StudioActions StudioUI::Render(
                 dl->AddText(ImVec2(wMin.x + 12.0f * dpiScale, wMin.y + 8.0f * dpiScale), IM_COL32(205, 228, 240, 235), "16 kHz PCM Waveform (Last 1024 samples, 2.5x display gain)");
                 }
                 ImGui::Dummy(ImVec2(std::max(1.0f, avail.x), std::max(1.0f, avail.y)));
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Fusion Scanner"))
+        {
+            m_activeTab = 3;
+            const float leftW = 310.0f * dpiScale;
+            ImGui::BeginChild("##FusionControls", ImVec2(leftW, 0), true);
+
+            if (ImGui::CollapsingHeader("Kinect Fusion (Lazy DLL)", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                ImGui::TextWrapped("Loads Kinect20.Fusion.dll only when you start a scan.");
+                ImGui::Spacing();
+
+                ImGui::Text("Status:");
+                ImGui::SameLine();
+                ImGui::TextColored(
+                    fusion.volumeActive
+                        ? (fusion.trackingOk ? ImVec4(0.32f, 0.90f, 0.55f, 1.0f) : ImVec4(0.95f, 0.68f, 0.25f, 1.0f))
+                        : ImVec4(0.65f, 0.72f, 0.80f, 1.0f),
+                    "%s", fusion.statusText.c_str());
+
+                if (fusion.dllLoaded)
+                    ImGui::TextDisabled("Device: %s", fusion.deviceText.c_str());
+
+                ImGui::Spacing();
+                if (!fusion.volumeActive)
+                {
+                    if (ImGui::Button("Start / Load Scanner", ImVec2(-1, 34.0f * dpiScale)))
+                        actions.requestFusionStart = true;
+                }
+                else
+                {
+                    const float halfW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    if (ImGui::Button(fusion.paused ? "Resume Scan" : "Pause Scan", ImVec2(halfW, 30.0f * dpiScale)))
+                        actions.requestFusionTogglePause = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reset Volume", ImVec2(halfW, 30.0f * dpiScale)))
+                        actions.requestFusionReset = true;
+
+                    if (ImGui::Button("Stop Scanner", ImVec2(-1, 28.0f * dpiScale)))
+                        actions.requestFusionStop = true;
+                }
+            }
+
+            if (ImGui::CollapsingHeader("Volume Settings", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                ImGui::BeginDisabled(fusion.volumeActive);
+                ImGui::Checkbox("Use GPU (C++ AMP)", &settings.fusionUseGpuAmp);
+
+                const char* vpmItems[] = { "64 vpm (Coarse / Large)", "128 vpm (Balanced)", "256 vpm (Fine / Small)" };
+                int vpmIdx = (settings.fusionVoxelsPerMeter < 96.0f) ? 0 : (settings.fusionVoxelsPerMeter < 192.0f ? 1 : 2);
+                if (ImGui::Combo("Density", &vpmIdx, vpmItems, 3))
+                    settings.fusionVoxelsPerMeter = (vpmIdx == 0) ? 64.0f : (vpmIdx == 1 ? 128.0f : 256.0f);
+
+                const char* resItems[] = { "256^3 voxels", "384^3 voxels", "512^3 voxels" };
+                int resIdx = (settings.fusionVoxelCount <= 256) ? 0 : (settings.fusionVoxelCount <= 384 ? 1 : 2);
+                if (ImGui::Combo("Grid Size", &resIdx, resItems, 3))
+                    settings.fusionVoxelCount = (resIdx == 0) ? 256 : (resIdx == 1 ? 384 : 512);
+
+                const float sizeM = static_cast<float>(settings.fusionVoxelCount) / settings.fusionVoxelsPerMeter;
+                ImGui::TextDisabled("Physical volume: %.2f x %.2f x %.2f m", sizeM, sizeM, sizeM);
+                ImGui::EndDisabled();
+
+                ImGui::SliderFloat("Min Depth (m)", &settings.fusionMinDepthM, 0.35f, 2.5f, "%.2f m");
+                ImGui::SliderFloat("Max Depth (m)", &settings.fusionMaxDepthM, settings.fusionMinDepthM + 0.25f, 8.0f, "%.2f m");
+            }
+
+            if (ImGui::CollapsingHeader("Telemetry & Export", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                ImGui::Text("Frames Integrated: %u", fusion.framesIntegrated);
+                ImGui::Text("Alignment Energy: %.5f", fusion.alignmentEnergy);
+                if (fusion.consecutiveTrackFailures > 0)
+                    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "Track Failures: %u", fusion.consecutiveTrackFailures);
+
+                ImGui::Spacing();
+                ImGui::BeginDisabled(!fusion.volumeActive || fusion.framesIntegrated == 0);
+                const float halfW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                if (ImGui::Button("Export .PLY", ImVec2(halfW, 30.0f * dpiScale)))
+                    actions.requestFusionExportPly = true;
+                ImGui::SameLine();
+                if (ImGui::Button("Export .OBJ", ImVec2(halfW, 30.0f * dpiScale)))
+                    actions.requestFusionExportObj = true;
+                ImGui::EndDisabled();
+
+                if (ImGui::Button("Open Scans Folder", ImVec2(-1, 26.0f * dpiScale)))
+                    actions.requestFusionOpenScans = true;
+
+                if (!fusion.lastExportPath.empty())
+                {
+                    ImGui::Spacing();
+                    ImGui::TextWrapped("Last Export: %s", fusion.lastExportPath.c_str());
+                    ImGui::TextDisabled("%u verts | %u tris", fusion.lastExportVerts, fusion.lastExportTris);
+                }
+            }
+
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+            ImGui::BeginChild("##FusionViewport", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            if (fusion.volumeActive && fusionPreviewSrv)
+            {
+                const float aspect = static_cast<float>(fusion.previewWidth) / static_cast<float>(std::max(1u, fusion.previewHeight));
+                float drawW = avail.x;
+                float drawH = drawW / aspect;
+                if (drawH > avail.y)
+                {
+                    drawH = avail.y;
+                    drawW = drawH * aspect;
+                }
+                const float padX = (avail.x - drawW) * 0.5f;
+                const float padY = (avail.y - drawH) * 0.5f;
+                if (padX > 0.0f || padY > 0.0f)
+                    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + std::max(0.0f, padX), ImGui::GetCursorPosY() + std::max(0.0f, padY)));
+                ImGui::Image(reinterpret_cast<ImTextureID>(fusionPreviewSrv), ImVec2(drawW, drawH));
+            }
+            else
+            {
+                const char* msg = "Click 'Start / Load Scanner' to initialize Kinect Fusion (Kinect20.Fusion.dll)";
+                const ImVec2 ts = ImGui::CalcTextSize(msg);
+                ImGui::SetCursorPos(ImVec2(std::max(12.0f, (avail.x - ts.x) * 0.5f), std::max(12.0f, (avail.y - ts.y) * 0.5f)));
+                ImGui::TextDisabled("%s", msg);
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
