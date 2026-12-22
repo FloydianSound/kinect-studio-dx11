@@ -46,6 +46,11 @@ Designed to combine `obs-kinect`'s GPU greenscreen pipeline with Kinect SDK 2.0'
 - **`Audio & Beam` Tab:** Native `IAudioBeam` polar beam radar, live 16 kHz PCM waveform, RMS/Peak dBFS meters, beam angle history, and Automatic/Manual steering (`-50°..+50°`).
 - **Optional Lazy-Loaded HD Face:** Dynamically loads `Kinect20.Face.dll` on demand (zero overhead when disabled) for 1347-vertex face mesh, head pose (Yaw/Pitch/Roll), and animation units.
 
+### Phase 4 — Kinect Fusion 3D Scanner
+- **Lazy-Loaded `Kinect20.Fusion.dll`:** Dynamically loads Kinect Fusion only when you click **Start / Load Scanner** (zero overhead when idle).
+- **GPU (C++ AMP) with CPU Fallback:** Configurable `Density` (`64`/`128`/`256` vpm), `Grid Size` (`256³`/`384³`/`512³`), and `Min/Max Depth` clip, with live `512×424` shaded preview.
+- **Mesh Export:** One-click marching-cubes export to **ASCII `.ply`** and **Wavefront `.obj`** (with normals) saved to `scans\` next to the executable, plus **Open Scans Folder**.
+
 ## Requirements
 
 - **OS:** Windows 10 / 11 (x64)
@@ -69,7 +74,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target package_dist
 ```
 
-This builds `build\kinect-studio-dx11.exe` and packages a portable copy into `dist\` (`dist\kinect-studio-dx11.exe`, `dist\shaders\*.hlsl`, `dist\Kinect20.Face.dll`, and `dist\NuiDatabase\`).
+This builds `build\kinect-studio-dx11.exe` and packages a portable copy into `dist\` (`dist\kinect-studio-dx11.exe`, `dist\shaders\*.hlsl`, `dist\Kinect20.Face.dll`, `dist\NuiDatabase\`, and `dist\Kinect20.Fusion.dll`).
 
 Run the app:
 
@@ -85,4 +90,4 @@ dist\kinect-studio-dx11.exe --smoke-test 5
 
 ## Roadmap
 
-- **Phase 4 (Optional):** Lazy-loaded Kinect Fusion (`Kinect20.Fusion.dll`) 3D room scanner + `.ply`/`.obj` export, and optional extra 512×424 RGB+IR fusion shaders.
+- **Optional Extras:** Extra `512×424` RGB+IR fusion shaders (`IR Luma + RGB Chroma`, `Hybrid Normals`, `Shader Seed`) as needed.
