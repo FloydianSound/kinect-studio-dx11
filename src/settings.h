@@ -91,7 +91,9 @@ enum class PointColorMode : int
     LiveRgb       = 0,
     ActiveIr      = 1,
     DepthGradient = 2,
-    BodyColor     = 3
+    BodyColor     = 3,
+    SolidColor    = 4,
+    Clay          = 5
 };
 
 enum class BackgroundEffect : int
@@ -235,6 +237,11 @@ struct AppSettings
     float          stage3dPointSizeMm = 8.0f;      // 2.0..24.0
     bool           stage3dSphereImpostor = true;
     PointColorMode stage3dColorMode = PointColorMode::LiveRgb;
+    float          stage3dPointColor[3] = { 0.86f, 0.90f, 0.96f }; // Used by Solid Color mode
+    float          stage3dGradNear[3]   = { 0.92f, 0.98f, 1.00f }; // Used by Depth Gradient mode
+    float          stage3dGradMid[3]    = { 0.16f, 0.72f, 0.68f };
+    float          stage3dGradFar[3]    = { 0.95f, 0.48f, 0.14f };
+    bool           stage3dTransparentBg = true;    // true = RGBA alpha=0 background on Spout/NDI output
     bool           stage3dForegroundOnly = false;
     bool           stage3dFloorLevelEnabled = true;
     bool           stage3dUseSdkFloor = true;

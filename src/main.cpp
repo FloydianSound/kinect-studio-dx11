@@ -96,6 +96,13 @@ namespace
 
 int main(int argc, char** argv)
 {
+    {
+        using FnSetThreadDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+        if (auto fn = reinterpret_cast<FnSetThreadDescription>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")))
+            fn(GetCurrentThread(), L"StudioMain");
+    }
+
     const double smokeTestSeconds = ParseSmokeTestSeconds(argc, argv);
     const bool isSmokeTest = (smokeTestSeconds > 0.0);
 
@@ -272,14 +279,19 @@ int main(int argc, char** argv)
             g_pendingResizeH = 0;
         }
 
-        // Compute demand so disabled specialty feeds cost zero GPU time when not previewed
-        const bool allTiles = (settings.viewMode == StudioViewMode::Grid3x3All);
-        const bool isHero = (settings.viewMode == StudioViewMode::SingleHero);
+        // Compute demand so disabled specialty feeds cost zero GPU time when not previewed or published
+        const bool liveTab = (ui.GetActiveTab() == 0);
+        const bool allTiles = liveTab && (settings.viewMode == StudioViewMode::Grid3x3All);
+        const bool isGrid2x2 = liveTab && (settings.viewMode == StudioViewMode::Grid2x2);
+        const bool isHero = liveTab && (settings.viewMode == StudioViewMode::SingleHero);
+        const bool ndiWantsOut = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::OutputLayer);
+        const bool ndiWantsColor = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::Color);
         const bool ndiWantsIr = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::ActiveIr);
         const bool ndiWantsDepth = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::Depth);
+        const bool ndiWants3d = settings.ndiEnabled && (settings.ndiFeedSource == NdiFeedSource::Stage3D);
         FeedRenderDemand demand{};
-        demand.irRgba    = settings.spoutIrRgbaEnabled || allTiles || (settings.viewMode == StudioViewMode::Grid2x2) || (isHero && settings.heroFeedIndex == 1);
-        demand.depthRgba = settings.spoutDepthRgbaEnabled || allTiles || (settings.viewMode == StudioViewMode::Grid2x2) || (isHero && settings.heroFeedIndex == 2);
+        demand.irRgba    = settings.spoutIrRgbaEnabled || allTiles || isGrid2x2 || (isHero && settings.heroFeedIndex == 1);
+        demand.depthRgba = settings.spoutDepthRgbaEnabled || allTiles || isGrid2x2 || (isHero && settings.heroFeedIndex == 2);
         demand.irRaw     = settings.spoutIrEnabled || ndiWantsIr || allTiles || (isHero && settings.heroFeedIndex == 4);
         demand.depthRaw  = settings.spoutDepthEnabled || (ndiWantsDepth && settings.depthFeedStyle != DepthFeedStyle::Raw16Bit);
         demand.depthVis  = allTiles || (isHero && settings.heroFeedIndex == 5) || (ndiWantsDepth && settings.depthFeedStyle == DepthFeedStyle::Raw16Bit);
@@ -287,14 +299,33 @@ int main(int argc, char** argv)
         demand.sensors   = settings.spoutSensorsEnabled || allTiles || (isHero && settings.heroFeedIndex == 7);
         demand.hybrid    = settings.spoutHybridEnabled || allTiles || (isHero && settings.heroFeedIndex == 8);
 
-        // Keep Depth/Color coordinate maps live for the active output space (and for pixel probe on raw Color tile / 3D stage)
+        // Keep Color / Depth / Color-map conversion gated strictly on active tabs & live outputs
         const bool stage3dActive = (ui.GetActiveTab() == 1) ||
                                    settings.spout3dEnabled ||
-                                   (settings.ndiEnabled && settings.ndiFeedSource == NdiFeedSource::Stage3D) ||
+                                   ndiWants3d ||
                                    isSmokeTest;
-        const bool needDepthMapForProbe = settings.showPixelProbe || (settings.visBrushMode != VisibilityBrushMode::Off);
-        kinect.SetNeedDepthMap(settings.UsesDepthMapping() || needDepthMapForProbe);
-        kinect.SetNeedColorMap(!settings.UsesDepthMapping() || stage3dActive);
+        const bool need2dProcessed = liveTab ||
+                                     settings.spoutRgbaEnabled ||
+                                     settings.spoutIrRgbaEnabled ||
+                                     settings.spoutDepthRgbaEnabled ||
+                                     settings.spoutMaskEnabled ||
+                                     settings.spoutSensorsEnabled ||
+                                     settings.spoutHybridEnabled ||
+                                     ndiWantsOut ||
+                                     isSmokeTest;
+        const bool needColor = liveTab ||
+                               settings.spoutRgbaEnabled ||
+                               settings.spoutColorEnabled ||
+                               settings.spoutHybridEnabled ||
+                               ndiWantsOut ||
+                               ndiWantsColor ||
+                               (stage3dActive && settings.stage3dColorMode == PointColorMode::LiveRgb) ||
+                               isSmokeTest;
+        const bool needDepthMapForProbe = liveTab && (settings.showPixelProbe || (settings.visBrushMode != VisibilityBrushMode::Off));
+        kinect.SetNeedColor(needColor);
+        kinect.SetNeedDepthMap((need2dProcessed && settings.UsesDepthMapping()) || needDepthMapForProbe);
+        kinect.SetNeedColorMap((need2dProcessed && !settings.UsesDepthMapping()) ||
+                               (stage3dActive && settings.stage3dColorMode == PointColorMode::LiveRgb));
 
         // Pull latest decoupled Kinect streams
         kinect.AcquireSnapshot(snapshot);
@@ -325,30 +356,37 @@ int main(int argc, char** argv)
         spout.SendFeed(SpoutFeedId::Hybrid,    gpu.GetHybridTexture(),           settings.spoutHybridEnabled);
         spout.SendFeed(SpoutFeedId::Stage3D,   stage3d.GetOutputTexture(),       settings.spout3dEnabled);
 
-        // Publish NDI 6 async feed (BGRA8 double-buffered staging readback)
+        // Publish NDI 6 async feed (BGRA8 double-buffered staging readback) at actual source cadence (~30 Hz)
         ID3D11Texture2D* ndiTex = gpu.GetOutputRgbaTexture();
+        bool ndiSourceUpdated = false;
         switch (settings.ndiFeedSource)
         {
         case NdiFeedSource::Color:
             ndiTex = gpu.GetColorTexture();
+            ndiSourceUpdated = snapshot.hasNewColor;
             break;
         case NdiFeedSource::Depth:
             ndiTex = (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit)
                 ? gpu.GetDepthVisTexture()
                 : gpu.GetDepthRaw8Texture();
+            ndiSourceUpdated = snapshot.hasNewDepth;
             break;
         case NdiFeedSource::ActiveIr:
             ndiTex = gpu.GetIrRawTexture();
+            ndiSourceUpdated = snapshot.hasNewIr;
             break;
         case NdiFeedSource::Stage3D:
             ndiTex = stage3d.GetOutputTexture();
+            ndiSourceUpdated = snapshot.hasNewDepth || snapshot.hasNewColor || (ui.GetActiveTab() == 1);
             break;
         case NdiFeedSource::OutputLayer:
         default:
             ndiTex = gpu.GetOutputRgbaTexture();
+            ndiSourceUpdated = snapshot.hasNewColor || snapshot.hasNewDepth || snapshot.hasNewBodyIndex || snapshot.hasNewIr;
             break;
         }
-        ndi.SendTexture(d3d.GetDevice(), d3d.GetContext(), ndiTex, settings.ndiEnabled, "KinectV2-Studio");
+        if (!settings.ndiEnabled || ndiSourceUpdated || !ndi.GetStatus().active || isSmokeTest)
+            ndi.SendTexture(d3d.GetDevice(), d3d.GetContext(), ndiTex, settings.ndiEnabled, "KinectV2-Studio");
 
         // Query live sender info
         StudioTelemetry tel{};

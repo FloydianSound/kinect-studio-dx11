@@ -138,6 +138,10 @@ namespace
         float depthSize[2];
         float colorSize[2];
         float bgColor[4];
+        float pointColor[4];
+        float gradNear[4];
+        float gradMid[4];
+        float gradFar[4];
     };
 
     constexpr int kBonePairs[][2] = {
@@ -548,8 +552,13 @@ bool Stage3D::Render(
     const Mat4 viewMat = LookAtRH(eye, target, { 0.0f, 1.0f, 0.0f });
     const Mat4 projMat = PerspectiveRH_ZO(50.0f * kDegToRad, static_cast<float>(m_width) / static_cast<float>(std::max(1u, m_height)), 0.05f, 30.0f);
 
-    // Clear target & depth buffer
-    const float clearCol[4] = { 0.045f, 0.055f, 0.072f, 1.0f };
+    // Clear target & depth buffer (transparent alpha=0 by default for Spout2/NDI compositing)
+    const float clearCol[4] = {
+        settings.stage3dTransparentBg ? 0.0f : 0.045f,
+        settings.stage3dTransparentBg ? 0.0f : 0.055f,
+        settings.stage3dTransparentBg ? 0.0f : 0.072f,
+        settings.stage3dTransparentBg ? 0.0f : 1.0f
+    };
     ctx->ClearRenderTargetView(m_rtRTV.Get(), clearCol);
     ctx->ClearDepthStencilView(m_dsDSV.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 
@@ -563,7 +572,7 @@ bool Stage3D::Render(
             cb->viewMat = viewMat;
             cb->projMat = projMat;
             cb->stride = static_cast<uint32_t>(std::clamp(settings.stage3dStride, 1, 3));
-            cb->colorMode = static_cast<uint32_t>(std::clamp(static_cast<int>(settings.stage3dColorMode), 0, 3));
+            cb->colorMode = static_cast<uint32_t>(std::clamp(static_cast<int>(settings.stage3dColorMode), 0, 5));
             cb->sphereImpostor = settings.stage3dSphereImpostor ? 1u : 0u;
             cb->foregroundOnly = settings.stage3dForegroundOnly ? 1u : 0u;
             cb->pointRadiusM = std::clamp(settings.stage3dPointSizeMm, 2.0f, 24.0f) * 0.001f;
@@ -574,7 +583,18 @@ bool Stage3D::Render(
             cb->depthSize[1] = static_cast<float>(KinectCapture::kDepthHeight);
             cb->colorSize[0] = static_cast<float>(KinectCapture::kColorWidth);
             cb->colorSize[1] = static_cast<float>(KinectCapture::kColorHeight);
-            cb->bgColor[0] = clearCol[0]; cb->bgColor[1] = clearCol[1]; cb->bgColor[2] = clearCol[2]; cb->bgColor[3] = 1.0f;
+            cb->bgColor[0] = clearCol[0]; cb->bgColor[1] = clearCol[1]; cb->bgColor[2] = clearCol[2]; cb->bgColor[3] = clearCol[3];
+            cb->pointColor[0] = std::clamp(settings.stage3dPointColor[0], 0.0f, 1.0f);
+            cb->pointColor[1] = std::clamp(settings.stage3dPointColor[1], 0.0f, 1.0f);
+            cb->pointColor[2] = std::clamp(settings.stage3dPointColor[2], 0.0f, 1.0f);
+            cb->pointColor[3] = 1.0f;
+            for (int i = 0; i < 3; ++i)
+            {
+                cb->gradNear[i] = std::clamp(settings.stage3dGradNear[i], 0.0f, 1.0f);
+                cb->gradMid[i]  = std::clamp(settings.stage3dGradMid[i],  0.0f, 1.0f);
+                cb->gradFar[i]  = std::clamp(settings.stage3dGradFar[i],  0.0f, 1.0f);
+            }
+            cb->gradNear[3] = cb->gradMid[3] = cb->gradFar[3] = 1.0f;
             ctx->Unmap(m_cbStage.Get(), 0);
         }
     }

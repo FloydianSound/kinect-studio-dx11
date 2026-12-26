@@ -176,8 +176,24 @@ bool LoadSettings(AppSettings& s)
         s.stage3dStride = std::clamp(j.value("stage3dStride", s.stage3dStride), 1, 3);
         s.stage3dPointSizeMm = std::clamp(j.value("stage3dPointSizeMm", s.stage3dPointSizeMm), 2.0f, 24.0f);
         s.stage3dSphereImpostor = j.value("stage3dSphereImpostor", s.stage3dSphereImpostor);
-        int cMode = std::clamp(j.value("stage3dColorMode", static_cast<int>(s.stage3dColorMode)), 0, 3);
+        int cMode = std::clamp(j.value("stage3dColorMode", static_cast<int>(s.stage3dColorMode)), 0, 5);
         s.stage3dColorMode = static_cast<PointColorMode>(cMode);
+        if (j.contains("stage3dPointColor") && j["stage3dPointColor"].is_array() && j["stage3dPointColor"].size() == 3)
+        {
+            for (int i = 0; i < 3; ++i)
+                s.stage3dPointColor[i] = std::clamp(j["stage3dPointColor"][i].get<float>(), 0.0f, 1.0f);
+        }
+        auto loadColor3 = [&](const char* key, float dst[3]) {
+            if (j.contains(key) && j[key].is_array() && j[key].size() == 3)
+            {
+                for (int i = 0; i < 3; ++i)
+                    dst[i] = std::clamp(j[key][i].get<float>(), 0.0f, 1.0f);
+            }
+        };
+        loadColor3("stage3dGradNear", s.stage3dGradNear);
+        loadColor3("stage3dGradMid", s.stage3dGradMid);
+        loadColor3("stage3dGradFar", s.stage3dGradFar);
+        s.stage3dTransparentBg = j.value("stage3dTransparentBg", s.stage3dTransparentBg);
         s.stage3dForegroundOnly = j.value("stage3dForegroundOnly", s.stage3dForegroundOnly);
         s.stage3dFloorLevelEnabled = j.value("stage3dFloorLevelEnabled", s.stage3dFloorLevelEnabled);
         s.stage3dUseSdkFloor = j.value("stage3dUseSdkFloor", s.stage3dUseSdkFloor);
@@ -290,6 +306,11 @@ bool SaveSettings(const AppSettings& s)
         {"stage3dPointSizeMm", s.stage3dPointSizeMm},
         {"stage3dSphereImpostor", s.stage3dSphereImpostor},
         {"stage3dColorMode", static_cast<int>(s.stage3dColorMode)},
+        {"stage3dPointColor", {s.stage3dPointColor[0], s.stage3dPointColor[1], s.stage3dPointColor[2]}},
+        {"stage3dGradNear", {s.stage3dGradNear[0], s.stage3dGradNear[1], s.stage3dGradNear[2]}},
+        {"stage3dGradMid", {s.stage3dGradMid[0], s.stage3dGradMid[1], s.stage3dGradMid[2]}},
+        {"stage3dGradFar", {s.stage3dGradFar[0], s.stage3dGradFar[1], s.stage3dGradFar[2]}},
+        {"stage3dTransparentBg", s.stage3dTransparentBg},
         {"stage3dForegroundOnly", s.stage3dForegroundOnly},
         {"stage3dFloorLevelEnabled", s.stage3dFloorLevelEnabled},
         {"stage3dUseSdkFloor", s.stage3dUseSdkFloor},

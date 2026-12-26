@@ -14,6 +14,10 @@ cbuffer Stage3DCB : register(b0)
     float2 gDepthSize;
     float2 gColorSize;
     float4 gBgColor;
+    float4 gPointColor;
+    float4 gGradNear;
+    float4 gGradMid;
+    float4 gGradFar;
 };
 
 Texture2D<float>  CleanDepthTex  : register(t0); // 512x424 R32_FLOAT (millimeters)
@@ -46,16 +50,9 @@ static const float3 kBodyPalette[6] = {
 float3 DepthColormap(float t)
 {
     t = saturate(t);
-    // Near = cyan/white, mid = teal/green, far = amber/navy
-    float3 c0 = float3(0.92, 0.98, 1.00);
-    float3 c1 = float3(0.12, 0.82, 0.88);
-    float3 c2 = float3(0.24, 0.56, 0.28);
-    float3 c3 = float3(0.95, 0.58, 0.14);
-    float3 c4 = float3(0.18, 0.14, 0.30);
-    if (t < 0.25) return lerp(c0, c1, t / 0.25);
-    if (t < 0.50) return lerp(c1, c2, (t - 0.25) / 0.25);
-    if (t < 0.75) return lerp(c2, c3, (t - 0.50) / 0.25);
-    return lerp(c3, c4, (t - 0.75) / 0.25);
+    if (t < 0.5)
+        return lerp(gGradNear.rgb, gGradMid.rgb, t * 2.0);
+    return lerp(gGradMid.rgb, gGradFar.rgb, (t - 0.5) * 2.0);
 }
 
 struct PSPointIn
@@ -132,7 +129,7 @@ PSPointIn VSPointCloud(uint vertId : SV_VertexID, uint instId : SV_InstanceID)
         float t = saturate((zM - gMinDepthM) / max(0.05, gMaxDepthM - gMinDepthM));
         col = DepthColormap(t);
     }
-    else // Body Color
+    else if (gColorMode == 3u) // Body Color
     {
         if (bodyIdx < 6u)
             col = kBodyPalette[bodyIdx];
@@ -142,6 +139,14 @@ PSPointIn VSPointCloud(uint vertId : SV_VertexID, uint instId : SV_InstanceID)
             float luma = lerp(0.45, 0.14, t);
             col = float3(luma * 0.85, luma * 0.92, luma);
         }
+    }
+    else if (gColorMode == 4u) // Solid Color
+    {
+        col = gPointColor.rgb;
+    }
+    else // Clay (matte sculpting shader)
+    {
+        col = float3(0.84, 0.78, 0.72);
     }
 
     o.color = col;
@@ -155,7 +160,22 @@ float4 PSPointCloud(PSPointIn input) : SV_TARGET
         discard;
 
     float3 col = input.color;
-    if (gSphereImpostor != 0u)
+    if (gColorMode == 5u) // Clay: soft matte sculpting light (warm key + cool sky bounce + gentle AO)
+    {
+        float nz = sqrt(max(0.0, 1.0 - r2));
+        float3 n = normalize(float3(input.quadUv.x, input.quadUv.y, nz));
+        float3 keyDir = normalize(float3(0.40, 0.70, 0.58));
+        float3 fillDir = normalize(float3(-0.55, 0.25, 0.50));
+        float ndl = max(0.0, dot(n, keyDir));
+        float wrap = saturate((dot(n, keyDir) + 0.35) / 1.35);
+        float fill = max(0.0, dot(n, fillDir));
+        float ao = lerp(0.72, 1.0, nz);
+        float3 light = float3(1.00, 0.95, 0.90) * (0.28 + 0.72 * wrap)
+                     + float3(0.68, 0.76, 0.90) * (0.20 * fill)
+                     + float3(1.00, 0.96, 0.92) * (0.06 * pow(ndl, 6.0));
+        col = col * light * ao;
+    }
+    else if (gSphereImpostor != 0u)
     {
         float nz = sqrt(max(0.0, 1.0 - r2));
         float3 n = normalize(float3(input.quadUv.x, input.quadUv.y, nz));

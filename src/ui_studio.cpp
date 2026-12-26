@@ -1178,6 +1178,9 @@ StudioActions StudioUI::Render(
                 if (ImGui::CollapsingHeader("3D Output (kinect_v2_3d)", ImGuiTreeNodeFlags_DefaultOpen))
                 {
                     DrawSpoutRow("kinect_v2_3d", &settings.spout3dEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Stage3D)]);
+                    ImGui::Checkbox("Transparent Background", &settings.stage3dTransparentBg);
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(alpha=0 on Spout/NDI)");
                     if (ImGui::SmallButton("Route NDI 6 to 3D Stage"))
                     {
                         settings.ndiFeedSource = NdiFeedSource::Stage3D;
@@ -1214,10 +1217,45 @@ StudioActions StudioUI::Render(
                     ImGui::SliderFloat("Point Size", &settings.stage3dPointSizeMm, 2.0f, 24.0f, "%.1f mm");
                     ImGui::Checkbox("Shaded Sphere Impostors", &settings.stage3dSphereImpostor);
 
-                    const char* cModes[] = { "Live RGB", "Active IR", "Depth Gradient", "Body Color" };
+                    const char* cModes[] = { "Live RGB", "Active IR", "Depth Gradient", "Body Color", "Solid Color", "Clay" };
                     int cIdx = static_cast<int>(settings.stage3dColorMode);
                     if (ImGui::Combo("Color Mode", &cIdx, cModes, IM_ARRAYSIZE(cModes)))
                         settings.stage3dColorMode = static_cast<PointColorMode>(cIdx);
+
+                    if (settings.stage3dColorMode == PointColorMode::SolidColor)
+                        ImGui::ColorEdit3("Point Color", settings.stage3dPointColor);
+                    else if (settings.stage3dColorMode == PointColorMode::DepthGradient)
+                    {
+                        // Live gradient preview bar (Near -> Mid -> Far)
+                        const ImVec2 barPos = ImGui::GetCursorScreenPos();
+                        const float barW = ImGui::GetContentRegionAvail().x;
+                        const float barH = 14.0f * dpiScale;
+                        const ImU32 colNear = ImGui::ColorConvertFloat4ToU32(ImVec4(settings.stage3dGradNear[0], settings.stage3dGradNear[1], settings.stage3dGradNear[2], 1.0f));
+                        const ImU32 colMid  = ImGui::ColorConvertFloat4ToU32(ImVec4(settings.stage3dGradMid[0],  settings.stage3dGradMid[1],  settings.stage3dGradMid[2],  1.0f));
+                        const ImU32 colFar  = ImGui::ColorConvertFloat4ToU32(ImVec4(settings.stage3dGradFar[0],  settings.stage3dGradFar[1],  settings.stage3dGradFar[2],  1.0f));
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        dl->AddRectFilledMultiColor(barPos, ImVec2(barPos.x + barW * 0.5f, barPos.y + barH), colNear, colMid, colMid, colNear);
+                        dl->AddRectFilledMultiColor(ImVec2(barPos.x + barW * 0.5f, barPos.y), ImVec2(barPos.x + barW, barPos.y + barH), colMid, colFar, colFar, colMid);
+                        dl->AddRect(barPos, ImVec2(barPos.x + barW, barPos.y + barH), IM_COL32(90, 110, 125, 180));
+                        ImGui::Dummy(ImVec2(barW, barH + 2.0f * dpiScale));
+
+                        ImGui::ColorEdit3("Near", settings.stage3dGradNear);
+                        ImGui::ColorEdit3("Mid",  settings.stage3dGradMid);
+                        ImGui::ColorEdit3("Far",  settings.stage3dGradFar);
+
+                        auto setGrad = [&](float n0, float n1, float n2, float m0, float m1, float m2, float f0, float f1, float f2) {
+                            settings.stage3dGradNear[0] = n0; settings.stage3dGradNear[1] = n1; settings.stage3dGradNear[2] = n2;
+                            settings.stage3dGradMid[0]  = m0; settings.stage3dGradMid[1]  = m1; settings.stage3dGradMid[2]  = m2;
+                            settings.stage3dGradFar[0]  = f0; settings.stage3dGradFar[1]  = f1; settings.stage3dGradFar[2]  = f2;
+                        };
+                        if (ImGui::SmallButton("Default")) setGrad(0.92f, 0.98f, 1.00f, 0.16f, 0.72f, 0.68f, 0.95f, 0.48f, 0.14f);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Thermal")) setGrad(1.00f, 0.96f, 0.75f, 0.95f, 0.35f, 0.12f, 0.16f, 0.06f, 0.28f);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Mono"))    setGrad(1.00f, 1.00f, 1.00f, 0.50f, 0.50f, 0.50f, 0.08f, 0.08f, 0.08f);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Neon"))    setGrad(0.20f, 0.96f, 1.00f, 0.65f, 0.25f, 0.98f, 1.00f, 0.20f, 0.55f);
+                    }
 
                     ImGui::Checkbox("Foreground Bodies Only", &settings.stage3dForegroundOnly);
                 }

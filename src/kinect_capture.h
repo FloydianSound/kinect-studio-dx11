@@ -118,6 +118,7 @@ public:
     bool IsConnected() const { return m_connected.load(); }
 
     void SetOutputResolution(OutputResolution res);
+    void SetNeedColor(bool needed);
     void SetNeedDepthMap(bool needed);
     void SetNeedColorMap(bool needed);
     void SetCameraControlSettings(const CameraControlSettings& cfg);
@@ -134,7 +135,7 @@ public:
     std::string GetStatusText() const;
 
 private:
-    void DepthWorkerLoop(void* depthReaderPtr, void* irReaderPtr, void* bodyIndexReaderPtr, void* bodyReaderPtr, void* mapperPtr, void* sensorPtr);
+    void DepthWorkerLoop(void* multiReaderPtr, void* mapperPtr, void* sensorPtr);
     void ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId);
     void AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr);
     void ReleaseSensor();
@@ -142,6 +143,7 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_connected{false};
     std::atomic<int>  m_targetResolution{static_cast<int>(OutputResolution::HD_1920x1080)};
+    std::atomic<bool> m_needColor{true};
     std::atomic<bool> m_needDepthMap{true};
     std::atomic<bool> m_needColorMap{true};
     std::atomic<uint64_t> m_camSettingsVersion{1};
@@ -156,11 +158,8 @@ private:
     // Raw COM pointers owned between Connect() and Disconnect() (released after all threads join)
     void* m_sensor = nullptr;
     void* m_mapper = nullptr;
-    void* m_depthReader = nullptr;
+    void* m_multiReader = nullptr;
     void* m_colorReader = nullptr;
-    void* m_irReader = nullptr;
-    void* m_bodyIndexReader = nullptr;
-    void* m_bodyReader = nullptr;
     void* m_audioReader = nullptr;
     void* m_audioBeam = nullptr;
 

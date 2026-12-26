@@ -24,6 +24,15 @@ namespace
 
     constexpr size_t kColorPixels = static_cast<size_t>(KinectCapture::kColorWidth) * KinectCapture::kColorHeight;
     constexpr size_t kDepthPixels = static_cast<size_t>(KinectCapture::kDepthWidth) * KinectCapture::kDepthHeight;
+
+    void NameCurrentThread(const wchar_t* name)
+    {
+        using FnSetThreadDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+        static auto fn = reinterpret_cast<FnSetThreadDescription>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
+        if (fn && name)
+            fn(GetCurrentThread(), name);
+    }
 }
 
 KinectCapture::KinectCapture()
@@ -55,21 +64,15 @@ void KinectCapture::ReleaseSensor()
 {
     auto* audioBeam = static_cast<IAudioBeam*>(m_audioBeam);
     auto* audioReader = static_cast<IAudioBeamFrameReader*>(m_audioReader);
-    auto* bodyReader = static_cast<IBodyFrameReader*>(m_bodyReader);
-    auto* bodyIndexReader = static_cast<IBodyIndexFrameReader*>(m_bodyIndexReader);
-    auto* irReader = static_cast<IInfraredFrameReader*>(m_irReader);
     auto* colorReader = static_cast<IColorFrameReader*>(m_colorReader);
-    auto* depthReader = static_cast<IDepthFrameReader*>(m_depthReader);
+    auto* multiReader = static_cast<IMultiSourceFrameReader*>(m_multiReader);
     auto* mapper = static_cast<ICoordinateMapper*>(m_mapper);
     auto* sensor = static_cast<IKinectSensor*>(m_sensor);
 
     SafeRelease(audioBeam);
     SafeRelease(audioReader);
-    SafeRelease(bodyReader);
-    SafeRelease(bodyIndexReader);
-    SafeRelease(irReader);
     SafeRelease(colorReader);
-    SafeRelease(depthReader);
+    SafeRelease(multiReader);
     SafeRelease(mapper);
     if (sensor)
     {
@@ -79,11 +82,8 @@ void KinectCapture::ReleaseSensor()
 
     m_audioBeam = nullptr;
     m_audioReader = nullptr;
-    m_bodyReader = nullptr;
-    m_bodyIndexReader = nullptr;
-    m_irReader = nullptr;
     m_colorReader = nullptr;
-    m_depthReader = nullptr;
+    m_multiReader = nullptr;
     m_mapper = nullptr;
     m_sensor = nullptr;
 }
@@ -121,51 +121,22 @@ bool KinectCapture::Connect()
         return false;
     }
 
-    IDepthFrameReader* depthReader = nullptr;
+    // Hardware-synced MultiSource reader for Depth + IR + BodyIndex + Body (all 30 FPS);
+    // Color stays on its own independent reader so low-light 15 FPS color never throttles depth/body.
+    IMultiSourceFrameReader* multiReader = nullptr;
+    sensor->OpenMultiSourceFrameReader(
+        FrameSourceTypes_Depth | FrameSourceTypes_Infrared | FrameSourceTypes_BodyIndex | FrameSourceTypes_Body,
+        &multiReader);
+
     IColorFrameReader* colorReader = nullptr;
-    IInfraredFrameReader* irReader = nullptr;
-    IBodyIndexFrameReader* bodyIndexReader = nullptr;
-    IBodyFrameReader* bodyReader = nullptr;
     IAudioBeamFrameReader* audioReader = nullptr;
     IAudioBeam* audioBeam = nullptr;
 
-    {
-        IDepthFrameSource* src = nullptr;
-        if (SUCCEEDED(sensor->get_DepthFrameSource(&src)) && src)
-        {
-            src->OpenReader(&depthReader);
-            SafeRelease(src);
-        }
-    }
     {
         IColorFrameSource* src = nullptr;
         if (SUCCEEDED(sensor->get_ColorFrameSource(&src)) && src)
         {
             src->OpenReader(&colorReader);
-            SafeRelease(src);
-        }
-    }
-    {
-        IInfraredFrameSource* src = nullptr;
-        if (SUCCEEDED(sensor->get_InfraredFrameSource(&src)) && src)
-        {
-            src->OpenReader(&irReader);
-            SafeRelease(src);
-        }
-    }
-    {
-        IBodyIndexFrameSource* src = nullptr;
-        if (SUCCEEDED(sensor->get_BodyIndexFrameSource(&src)) && src)
-        {
-            src->OpenReader(&bodyIndexReader);
-            SafeRelease(src);
-        }
-    }
-    {
-        IBodyFrameSource* src = nullptr;
-        if (SUCCEEDED(sensor->get_BodyFrameSource(&src)) && src)
-        {
-            src->OpenReader(&bodyReader);
             SafeRelease(src);
         }
     }
@@ -186,17 +157,14 @@ bool KinectCapture::Connect()
 
     m_sensor = sensor;
     m_mapper = mapper;
-    m_depthReader = depthReader;
+    m_multiReader = multiReader;
     m_colorReader = colorReader;
-    m_irReader = irReader;
-    m_bodyIndexReader = bodyIndexReader;
-    m_bodyReader = bodyReader;
     m_audioReader = audioReader;
     m_audioBeam = audioBeam;
 
-    if (!depthReader)
+    if (!multiReader)
     {
-        setStatus("Failed to open IDepthFrameReader");
+        setStatus("Failed to open IMultiSourceFrameReader");
         ReleaseSensor();
         return false;
     }
@@ -210,7 +178,7 @@ bool KinectCapture::Connect()
 
     m_depthThread = std::thread(
         &KinectCapture::DepthWorkerLoop, this,
-        m_depthReader, m_irReader, m_bodyIndexReader, m_bodyReader, m_mapper, m_sensor);
+        m_multiReader, m_mapper, m_sensor);
 
     if (colorReader)
     {
@@ -268,6 +236,11 @@ void KinectCapture::Disconnect()
 void KinectCapture::SetOutputResolution(OutputResolution res)
 {
     m_targetResolution.store(static_cast<int>(res));
+}
+
+void KinectCapture::SetNeedColor(bool needed)
+{
+    m_needColor.store(needed);
 }
 
 void KinectCapture::SetNeedDepthMap(bool needed)
@@ -445,6 +418,7 @@ void KinectCapture::AcquireSnapshot(KinectFrameSnapshot& snap)
 
 void KinectCapture::ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId)
 {
+    NameCurrentThread(L"KinectColor");
     auto* colorReader = static_cast<IColorFrameReader*>(colorReaderPtr);
     WAITABLE_HANDLE colorEvent = 0;
     colorReader->SubscribeFrameArrived(&colorEvent);
@@ -471,7 +445,17 @@ void KinectCapture::ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId)
     while (m_running.load())
     {
         if (colorEvent)
-            WaitForSingleObject(reinterpret_cast<HANDLE>(colorEvent), 50);
+        {
+            const DWORD waitRes = WaitForSingleObject(reinterpret_cast<HANDLE>(colorEvent), 50);
+            if (waitRes == WAIT_OBJECT_0)
+            {
+                IColorFrameArrivedEventArgs* args = nullptr;
+                if (SUCCEEDED(colorReader->GetFrameArrivedEventData(colorEvent, &args)) && args)
+                    SafeRelease(args);
+                else
+                    Sleep(5); // Guard against busy-spin if event handle fails to reset
+            }
+        }
         else
             Sleep(10);
 
@@ -488,12 +472,16 @@ void KinectCapture::ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId)
         IColorFrame* frame = nullptr;
         if (SUCCEEDED(colorReader->AcquireLatestFrame(&frame)) && frame)
         {
-            if (SUCCEEDED(frame->CopyConvertedFrameDataToArray(
-                    static_cast<UINT>(localColor.size()), localColor.data(), ColorImageFormat_Bgra)))
+            firstColorFrameSeen = true;
+            ++winColorCount;
+
+            if (m_needColor.load())
             {
-                gotColor = true;
-                firstColorFrameSeen = true;
-                ++winColorCount;
+                if (SUCCEEDED(frame->CopyConvertedFrameDataToArray(
+                        static_cast<UINT>(localColor.size()), localColor.data(), ColorImageFormat_Bgra)))
+                {
+                    gotColor = true;
+                }
             }
 
             IColorCameraSettings* cs = nullptr;
@@ -570,22 +558,17 @@ void KinectCapture::ColorWorkerLoop(void* colorReaderPtr, std::wstring uniqueId)
 }
 
 void KinectCapture::DepthWorkerLoop(
-    void* depthReaderPtr,
-    void* irReaderPtr,
-    void* bodyIndexReaderPtr,
-    void* bodyReaderPtr,
+    void* multiReaderPtr,
     void* mapperPtr,
     void* sensorPtr)
 {
-    auto* depthReader = static_cast<IDepthFrameReader*>(depthReaderPtr);
-    auto* irReader = static_cast<IInfraredFrameReader*>(irReaderPtr);
-    auto* bodyIndexReader = static_cast<IBodyIndexFrameReader*>(bodyIndexReaderPtr);
-    auto* bodyReader = static_cast<IBodyFrameReader*>(bodyReaderPtr);
+    NameCurrentThread(L"KinectDepth");
+    auto* multiReader = static_cast<IMultiSourceFrameReader*>(multiReaderPtr);
     auto* mapper = static_cast<ICoordinateMapper*>(mapperPtr);
     auto* sensor = static_cast<IKinectSensor*>(sensorPtr);
 
-    WAITABLE_HANDLE depthEvent = 0;
-    depthReader->SubscribeFrameArrived(&depthEvent);
+    WAITABLE_HANDLE multiEvent = 0;
+    multiReader->SubscribeMultiSourceFrameArrived(&multiEvent);
 
     std::vector<uint16_t> localDepth(kDepthPixels, 0);
     std::vector<uint16_t> localDepthForMap(kDepthPixels, 0);
@@ -609,8 +592,18 @@ void KinectCapture::DepthWorkerLoop(
 
     while (m_running.load())
     {
-        if (depthEvent)
-            WaitForSingleObject(reinterpret_cast<HANDLE>(depthEvent), 50);
+        if (multiEvent)
+        {
+            const DWORD waitRes = WaitForSingleObject(reinterpret_cast<HANDLE>(multiEvent), 50);
+            if (waitRes == WAIT_OBJECT_0)
+            {
+                IMultiSourceFrameArrivedEventArgs* args = nullptr;
+                if (SUCCEEDED(multiReader->GetMultiSourceFrameArrivedEventData(multiEvent, &args)) && args)
+                    SafeRelease(args);
+                else
+                    Sleep(5); // Guard against busy-spin if event handle fails to reset
+            }
+        }
         else
             Sleep(10);
 
@@ -631,23 +624,155 @@ void KinectCapture::DepthWorkerLoop(
         int trackedBodies = -1;
         std::array<TrackedBodyData, 6> localBodies{};
 
-        // 1. Depth frame
+        // Acquire hardware-synced Depth + IR + BodyIndex + Body together in one multi-source frame
+        IMultiSourceFrame* multiFrame = nullptr;
+        if (SUCCEEDED(multiReader->AcquireLatestFrame(&multiFrame)) && multiFrame)
         {
-            IDepthFrame* frame = nullptr;
-            if (SUCCEEDED(depthReader->AcquireLatestFrame(&frame)) && frame)
+            // 1. Depth frame
             {
-                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localDepthForMap.data())))
+                IDepthFrameReference* ref = nullptr;
+                if (SUCCEEDED(multiFrame->get_DepthFrameReference(&ref)) && ref)
                 {
-                    localDepth = localDepthForMap;
-                    gotDepth = true;
-                    haveDepth = true;
-                    ++winDepthCount;
+                    IDepthFrame* frame = nullptr;
+                    if (SUCCEEDED(ref->AcquireFrame(&frame)) && frame)
+                    {
+                        if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localDepthForMap.data())))
+                        {
+                            localDepth = localDepthForMap;
+                            gotDepth = true;
+                            haveDepth = true;
+                            ++winDepthCount;
+                        }
+                        SafeRelease(frame);
+                    }
+                    SafeRelease(ref);
                 }
-                SafeRelease(frame);
             }
+
+            // 2. Infrared frame (hardware-synced with depth)
+            {
+                IInfraredFrameReference* ref = nullptr;
+                if (SUCCEEDED(multiFrame->get_InfraredFrameReference(&ref)) && ref)
+                {
+                    IInfraredFrame* frame = nullptr;
+                    if (SUCCEEDED(ref->AcquireFrame(&frame)) && frame)
+                    {
+                        if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localIr.data())))
+                            gotIr = true;
+                        SafeRelease(frame);
+                    }
+                    SafeRelease(ref);
+                }
+            }
+
+            // 3. BodyIndex frame (hardware-synced with depth — zero 33 ms mask lag)
+            {
+                IBodyIndexFrameReference* ref = nullptr;
+                if (SUCCEEDED(multiFrame->get_BodyIndexFrameReference(&ref)) && ref)
+                {
+                    IBodyIndexFrame* frame = nullptr;
+                    if (SUCCEEDED(ref->AcquireFrame(&frame)) && frame)
+                    {
+                        if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localBodyIndex.data())))
+                            gotBodyIndex = true;
+                        SafeRelease(frame);
+                    }
+                    SafeRelease(ref);
+                }
+            }
+
+            // 4. Body frame (6-body skeletons + FloorClipPlane, hardware-synced with depth)
+            {
+                IBodyFrameReference* ref = nullptr;
+                if (SUCCEEDED(multiFrame->get_BodyFrameReference(&ref)) && ref)
+                {
+                    IBodyFrame* frame = nullptr;
+                    if (SUCCEEDED(ref->AcquireFrame(&frame)) && frame)
+                    {
+                        Vector4 fcp{};
+                        if (SUCCEEDED(frame->get_FloorClipPlane(&fcp)))
+                        {
+                            const float n2 = fcp.x * fcp.x + fcp.y * fcp.y + fcp.z * fcp.z;
+                            if (std::isfinite(fcp.x) && std::isfinite(fcp.y) && std::isfinite(fcp.z) &&
+                                std::isfinite(fcp.w) && n2 > 0.25f)
+                            {
+                                localFloorPlane[0] = fcp.x;
+                                localFloorPlane[1] = fcp.y;
+                                localFloorPlane[2] = fcp.z;
+                                localFloorPlane[3] = fcp.w;
+                                gotFloorPlane = true;
+                            }
+                        }
+
+                        IBody* bodies[BODY_COUNT]{};
+                        if (SUCCEEDED(frame->GetAndRefreshBodyData(BODY_COUNT, bodies)))
+                        {
+                            int count = 0;
+                            for (int i = 0; i < BODY_COUNT; ++i)
+                            {
+                                if (bodies[i])
+                                {
+                                    BOOLEAN tracked = FALSE;
+                                    if (SUCCEEDED(bodies[i]->get_IsTracked(&tracked)) && tracked)
+                                    {
+                                        ++count;
+                                        TrackedBodyData& bd = localBodies[i];
+                                        bd.tracked = true;
+                                        UINT64 tid = 0;
+                                        if (SUCCEEDED(bodies[i]->get_TrackingId(&tid)))
+                                            bd.trackingId = tid;
+                                        HandState lh = HandState_Unknown, rh = HandState_Unknown;
+                                        if (SUCCEEDED(bodies[i]->get_HandLeftState(&lh)))
+                                            bd.leftHandState = static_cast<uint8_t>(lh);
+                                        if (SUCCEEDED(bodies[i]->get_HandRightState(&rh)))
+                                            bd.rightHandState = static_cast<uint8_t>(rh);
+
+                                        Joint joints[JointType_Count]{};
+                                        if (SUCCEEDED(bodies[i]->GetJoints(JointType_Count, joints)))
+                                        {
+                                            for (int j = 0; j < JointType_Count; ++j)
+                                            {
+                                                JointPoint& jp = bd.joints[j];
+                                                jp.trackingState = static_cast<uint8_t>(joints[j].TrackingState);
+                                                jp.camX = joints[j].Position.X;
+                                                jp.camY = joints[j].Position.Y;
+                                                jp.camZ = joints[j].Position.Z;
+
+                                                if (joints[j].TrackingState != TrackingState_NotTracked)
+                                                {
+                                                    DepthSpacePoint dp{};
+                                                    if (SUCCEEDED(mapper->MapCameraPointToDepthSpace(joints[j].Position, &dp)) &&
+                                                        std::isfinite(dp.X) && std::isfinite(dp.Y))
+                                                    {
+                                                        jp.depthX = dp.X;
+                                                        jp.depthY = dp.Y;
+                                                    }
+                                                    ColorSpacePoint cp{};
+                                                    if (SUCCEEDED(mapper->MapCameraPointToColorSpace(joints[j].Position, &cp)) &&
+                                                        std::isfinite(cp.X) && std::isfinite(cp.Y))
+                                                    {
+                                                        jp.colorX = cp.X;
+                                                        jp.colorY = cp.Y;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SafeRelease(bodies[i]);
+                                }
+                            }
+                            trackedBodies = count;
+                        }
+                        SafeRelease(frame);
+                    }
+                    SafeRelease(ref);
+                }
+            }
+
+            SafeRelease(multiFrame);
         }
 
-        // 2. Coordinate mapping directly into RG32F buffers (HLSL handles isfinite checks on GPU!)
+        // 5. Coordinate mapping directly into RG32F buffers (HLSL handles isfinite checks on GPU!)
         const bool wantDepthMap = m_needDepthMap.load();
         const bool wantColorMap = m_needColorMap.load();
         if (haveDepth && (gotDepth || wantDepthMap != lastNeedDepthMap || wantColorMap != lastNeedColorMap))
@@ -676,7 +801,7 @@ void KinectCapture::DepthWorkerLoop(
             lastNeedColorMap = wantColorMap;
         }
 
-        // 2b. Camera-space LUT from SDK (fetched once after depth stream starts)
+        // 5b. Camera-space LUT from SDK (fetched once after depth stream starts)
         if (haveDepth && !haveSdkCameraTable)
         {
             const auto nowTry = std::chrono::steady_clock::now();
@@ -709,114 +834,6 @@ void KinectCapture::DepthWorkerLoop(
                 {
                     CoTaskMemFree(table);
                 }
-            }
-        }
-
-        // 3. Infrared frame (non-blocking)
-        if (irReader)
-        {
-            IInfraredFrame* frame = nullptr;
-            if (SUCCEEDED(irReader->AcquireLatestFrame(&frame)) && frame)
-            {
-                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localIr.data())))
-                    gotIr = true;
-                SafeRelease(frame);
-            }
-        }
-
-        // 4. BodyIndex frame (non-blocking)
-        if (bodyIndexReader)
-        {
-            IBodyIndexFrame* frame = nullptr;
-            if (SUCCEEDED(bodyIndexReader->AcquireLatestFrame(&frame)) && frame)
-            {
-                if (SUCCEEDED(frame->CopyFrameDataToArray(static_cast<UINT>(kDepthPixels), localBodyIndex.data())))
-                    gotBodyIndex = true;
-                SafeRelease(frame);
-            }
-        }
-
-        // 5. Body frame (6-body skeletons: 3D camera + mapped 2D depth/color joints + hand states)
-        if (bodyReader)
-        {
-            IBodyFrame* frame = nullptr;
-            if (SUCCEEDED(bodyReader->AcquireLatestFrame(&frame)) && frame)
-            {
-                Vector4 fcp{};
-                if (SUCCEEDED(frame->get_FloorClipPlane(&fcp)))
-                {
-                    const float n2 = fcp.x * fcp.x + fcp.y * fcp.y + fcp.z * fcp.z;
-                    if (std::isfinite(fcp.x) && std::isfinite(fcp.y) && std::isfinite(fcp.z) &&
-                        std::isfinite(fcp.w) && n2 > 0.25f)
-                    {
-                        localFloorPlane[0] = fcp.x;
-                        localFloorPlane[1] = fcp.y;
-                        localFloorPlane[2] = fcp.z;
-                        localFloorPlane[3] = fcp.w;
-                        gotFloorPlane = true;
-                    }
-                }
-
-                IBody* bodies[BODY_COUNT]{};
-                if (SUCCEEDED(frame->GetAndRefreshBodyData(BODY_COUNT, bodies)))
-                {
-                    int count = 0;
-                    for (int i = 0; i < BODY_COUNT; ++i)
-                    {
-                        if (bodies[i])
-                        {
-                            BOOLEAN tracked = FALSE;
-                            if (SUCCEEDED(bodies[i]->get_IsTracked(&tracked)) && tracked)
-                            {
-                                ++count;
-                                TrackedBodyData& bd = localBodies[i];
-                                bd.tracked = true;
-                                UINT64 tid = 0;
-                                if (SUCCEEDED(bodies[i]->get_TrackingId(&tid)))
-                                    bd.trackingId = tid;
-                                HandState lh = HandState_Unknown, rh = HandState_Unknown;
-                                if (SUCCEEDED(bodies[i]->get_HandLeftState(&lh)))
-                                    bd.leftHandState = static_cast<uint8_t>(lh);
-                                if (SUCCEEDED(bodies[i]->get_HandRightState(&rh)))
-                                    bd.rightHandState = static_cast<uint8_t>(rh);
-
-                                Joint joints[JointType_Count]{};
-                                if (SUCCEEDED(bodies[i]->GetJoints(JointType_Count, joints)))
-                                {
-                                    for (int j = 0; j < JointType_Count; ++j)
-                                    {
-                                        JointPoint& jp = bd.joints[j];
-                                        jp.trackingState = static_cast<uint8_t>(joints[j].TrackingState);
-                                        jp.camX = joints[j].Position.X;
-                                        jp.camY = joints[j].Position.Y;
-                                        jp.camZ = joints[j].Position.Z;
-
-                                        if (joints[j].TrackingState != TrackingState_NotTracked)
-                                        {
-                                            DepthSpacePoint dp{};
-                                            if (SUCCEEDED(mapper->MapCameraPointToDepthSpace(joints[j].Position, &dp)) &&
-                                                std::isfinite(dp.X) && std::isfinite(dp.Y))
-                                            {
-                                                jp.depthX = dp.X;
-                                                jp.depthY = dp.Y;
-                                            }
-                                            ColorSpacePoint cp{};
-                                            if (SUCCEEDED(mapper->MapCameraPointToColorSpace(joints[j].Position, &cp)) &&
-                                                std::isfinite(cp.X) && std::isfinite(cp.Y))
-                                            {
-                                                jp.colorX = cp.X;
-                                                jp.colorY = cp.Y;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            SafeRelease(bodies[i]);
-                        }
-                    }
-                    trackedBodies = count;
-                }
-                SafeRelease(frame);
             }
         }
 
@@ -890,12 +907,13 @@ void KinectCapture::DepthWorkerLoop(
         }
     }
 
-    if (depthEvent)
-        depthReader->UnsubscribeFrameArrived(depthEvent);
+    if (multiEvent)
+        multiReader->UnsubscribeMultiSourceFrameArrived(multiEvent);
 }
 
 void KinectCapture::AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr)
 {
+    NameCurrentThread(L"KinectAudio");
     auto* audioReader = static_cast<IAudioBeamFrameReader*>(audioReaderPtr);
     auto* audioBeam = static_cast<IAudioBeam*>(audioBeamPtr);
     if (!audioReader)
@@ -910,7 +928,17 @@ void KinectCapture::AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr)
     while (m_running.load())
     {
         if (audioEvent)
-            WaitForSingleObject(reinterpret_cast<HANDLE>(audioEvent), 50);
+        {
+            const DWORD waitRes = WaitForSingleObject(reinterpret_cast<HANDLE>(audioEvent), 50);
+            if (waitRes == WAIT_OBJECT_0)
+            {
+                IAudioBeamFrameArrivedEventArgs* args = nullptr;
+                if (SUCCEEDED(audioReader->GetFrameArrivedEventData(audioEvent, &args)) && args)
+                    SafeRelease(args);
+                else
+                    Sleep(5); // Guard against busy-spin if event handle fails to reset
+            }
+        }
         else
             Sleep(16);
 
