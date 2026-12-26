@@ -9,19 +9,17 @@
 
 enum class SpoutFeedId : int
 {
-    // Primary keyed RGBA feeds (defaults ON)
+    // Primary keyed RGBA feeds (kinect_v2_rgba ON by default; IR/Depth RGBA OFF by default)
     Rgba = 0,     // kinect_v2_rgba       (Color RGB + Keyed Alpha)
     IrRgba,       // kinect_v2_ir_rgba    (Active IR + Keyed Alpha)
     DepthRgba,    // kinect_v2_depth_rgba (Depth + Keyed Alpha)
 
     // Specialty / advanced feeds (defaults OFF)
-    Color,        // kinect_v2_color      (Raw unkeyed Color)
-    Ir,           // kinect_v2_ir         (Raw unkeyed Active IR)
-    Depth,        // kinect_v2_depth      (Raw unkeyed Depth: Grayscale/Colormap/16-bit)
+    Color,        // kinect_v2_color      (Raw unkeyed Color 1920x1080)
+    Ir,           // kinect_v2_ir         (Raw unkeyed Active IR 512x424)
+    Depth,        // kinect_v2_depth      (Raw unkeyed Depth 512x424: Grayscale/Colormap/16-bit)
     Mask,         // kinect_v2_mask       (Standalone opaque silhouette matte)
-    Sensors,      // kinect_v2_sensors    (Packed multi-sensor RGBA)
-    Hybrid,       // kinect_v2_hybrid     (Active IR Luma + RGB Chroma)
-    Stage3D,      // kinect_v2_3d         (3D Point Cloud Stage 1280x720)
+    Stage3D,      // kinect_v2_3d         (3D Point Cloud Stage)
 
     Count
 };

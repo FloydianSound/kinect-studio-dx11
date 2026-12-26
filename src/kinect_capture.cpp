@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace
 {
@@ -818,8 +819,9 @@ void KinectCapture::DepthWorkerLoop(
                     {
                         const float x = table[i].X;
                         const float y = table[i].Y;
-                        localCameraTable[i * 2]     = std::isfinite(x) ? x : 0.0f;
-                        localCameraTable[i * 2 + 1] = std::isfinite(y) ? y : 0.0f;
+                        const float qnan = std::numeric_limits<float>::quiet_NaN();
+                        localCameraTable[i * 2]     = std::isfinite(x) ? x : qnan;
+                        localCameraTable[i * 2 + 1] = std::isfinite(y) ? y : qnan;
                         if (std::isfinite(x) && std::isfinite(y) && (std::fabs(x) > 0.01f || std::fabs(y) > 0.01f))
                             finiteOk = true;
                     }

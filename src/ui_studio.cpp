@@ -467,6 +467,24 @@ void StudioUI::DrawFeedTile(
             ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f));
     }
 
+    // Preview-only Visibility Mask overlay (green = Keep, red = Hide; never baked into Spout2/NDI)
+    if (settings.showVisMaskOverlay && settings.visMaskEnabled && gpu.HasVisibilityMaskStrokes())
+    {
+        ID3D11ShaderResourceView* ovSrv = nullptr;
+        if (coordSpace == TileCoordSpace::Processed)
+            ovSrv = gpu.GetVisOverlayProcSRV();
+        else if (coordSpace == TileCoordSpace::DepthNative)
+            ovSrv = gpu.GetVisOverlayNativeSRV();
+
+        if (ovSrv)
+        {
+            dl->AddImage(
+                reinterpret_cast<ImTextureID>(ovSrv),
+                imgMin, imgMax,
+                ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f));
+        }
+    }
+
     if (settings.showSkeletonOverlay)
         DrawSkeletonOverlay(dl, imgMin, imgMax, coordSpace, settings, gpu.GetOutputWidth(), gpu.GetOutputHeight(), snapshot, dpiScale);
 
@@ -756,27 +774,18 @@ StudioActions StudioUI::Render(
                     DrawSpoutRow("kinect_v2_ir_rgba",    &settings.spoutIrRgbaEnabled,    tel.spoutStatus[static_cast<int>(SpoutFeedId::IrRgba)]);
                     DrawSpoutRow("kinect_v2_depth_rgba", &settings.spoutDepthRgbaEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::DepthRgba)]);
 
-                    const char* depthStyles[] = { "Grayscale (Near=White)", "Colormap", "16-bit (TD Raw Depth)" };
+                    const char* depthStyles[] = { "Grayscale (Near=White)", "Colormap", "16-bit (kinect_v2_depth Raw)" };
                     int dStyle = static_cast<int>(settings.depthFeedStyle);
                     if (ImGui::Combo("Depth Style", &dStyle, depthStyles, IM_ARRAYSIZE(depthStyles)))
                         settings.depthFeedStyle = static_cast<DepthFeedStyle>(dStyle);
+                    if (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit)
+                        ImGui::TextDisabled("16-bit applies to kinect_v2_depth; Depth+Alpha stays 8-bit");
 
                     ImGui::Spacing();
                     if (ImGui::TreeNode("Specialty / Advanced Feeds"))
                     {
                         ImGui::TextDisabled("Processed (%ux%u aligned):", gpu.GetOutputWidth(), gpu.GetOutputHeight());
-                        DrawSpoutRow("kinect_v2_mask",    &settings.spoutMaskEnabled,    tel.spoutStatus[static_cast<int>(SpoutFeedId::Mask)]);
-                        DrawSpoutRow("kinect_v2_sensors", &settings.spoutSensorsEnabled, tel.spoutStatus[static_cast<int>(SpoutFeedId::Sensors)]);
-                        DrawSpoutRow("kinect_v2_hybrid",  &settings.spoutHybridEnabled,  tel.spoutStatus[static_cast<int>(SpoutFeedId::Hybrid)]);
-
-                        const char* packModes[] = { "R=Depth G=IR B=Mask A=1", "RG=Depth16 B=IR A=Mask" };
-                        int pMode = static_cast<int>(settings.sensorsPackMode);
-                        if (ImGui::Combo("Sensors Pack", &pMode, packModes, IM_ARRAYSIZE(packModes)))
-                            settings.sensorsPackMode = static_cast<SensorsPackMode>(pMode);
-
-                        ImGui::SliderFloat("Hybrid IR Blend", &settings.hybridIrBlend, 0.0f, 1.0f, "%.2f");
-                        ImGui::SliderFloat("Hybrid Chroma", &settings.hybridChromaBoost, 0.0f, 2.0f, "%.2f");
-                        ImGui::Checkbox("Mask Hybrid Alpha", &settings.hybridApplyMask);
+                        DrawSpoutRow("kinect_v2_mask",  &settings.spoutMaskEnabled,  tel.spoutStatus[static_cast<int>(SpoutFeedId::Mask)]);
 
                         ImGui::Separator();
                         ImGui::TextDisabled("Raw Sensor (native hardware res):");
@@ -930,6 +939,7 @@ StudioActions StudioUI::Render(
                     ImGui::BeginDisabled(!settings.depthCleanupEnabled);
                     ImGui::SliderFloat("Temporal EMA", &settings.temporalEma, 0.0f, 0.9f, "%.2f");
                     ImGui::SliderInt("Dirty-Depth Hold", &settings.dirtyDepthHoldFrames, 0, 8, "%d frames");
+                    ImGui::SliderInt("BodyIndex Hold", &settings.bodyIndexHoldFrames, 0, 8, "%d frames");
                     ImGui::Checkbox("3x3 Hole-Closing", &settings.holeCloseEnabled);
                     ImGui::Checkbox("3x3 Spatial Bilateral", &settings.bilateralEnabled);
                     if (settings.bilateralEnabled)
@@ -1012,6 +1022,8 @@ StudioActions StudioUI::Render(
                 if (ImGui::CollapsingHeader("Visibility Mask (Paintable)"))
                 {
                     ImGui::Checkbox("Enable Static Mask", &settings.visMaskEnabled);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Show Overlay", &settings.showVisMaskOverlay);
                     ImGui::TextUnformatted("Brush:");
                     ImGui::SameLine();
                     if (ImGui::RadioButton("Off##vm", settings.visBrushMode == VisibilityBrushMode::Off))
@@ -1055,8 +1067,8 @@ StudioActions StudioUI::Render(
                 if (ImGui::RadioButton("2x2 Primary", settings.viewMode == StudioViewMode::Grid2x2))
                     settings.viewMode = StudioViewMode::Grid2x2;
                 ImGui::SameLine();
-                if (ImGui::RadioButton("3x3 All Feeds", settings.viewMode == StudioViewMode::Grid3x3All))
-                    settings.viewMode = StudioViewMode::Grid3x3All;
+                if (ImGui::RadioButton("All Feeds (7)", settings.viewMode == StudioViewMode::GridAllFeeds))
+                    settings.viewMode = StudioViewMode::GridAllFeeds;
                 ImGui::SameLine();
                 if (ImGui::RadioButton("Single Hero", settings.viewMode == StudioViewMode::SingleHero))
                     settings.viewMode = StudioViewMode::SingleHero;
@@ -1067,9 +1079,10 @@ StudioActions StudioUI::Render(
                     ImGui::SetNextItemWidth(175.0f * dpiScale);
                     const char* feedNames[] = {
                         "Output RGBA", "IR + Alpha", "Depth + Alpha",
-                        "Color (Raw)", "Active IR (Raw)", "Depth (Preview)",
-                        "Mask Matte", "Packed Sensors", "Hybrid IR+RGB"
+                        "Color (Raw)", "Active IR (Raw)", "Depth (Raw)",
+                        "Mask Matte"
                     };
+                    settings.heroFeedIndex = std::clamp(settings.heroFeedIndex, 0, 6);
                     ImGui::Combo("##HeroFeed", &settings.heroFeedIndex, feedNames, IM_ARRAYSIZE(feedNames));
                 }
 
@@ -1084,21 +1097,19 @@ StudioActions StudioUI::Render(
                 struct FeedDesc { const char* id; const char* title; ID3D11ShaderResourceView* srv; uint32_t w; uint32_t h; TileCoordSpace space; bool checker; bool live; };
                 auto isLive = [&](SpoutFeedId id) { return tel.spoutStatus[static_cast<int>(id)].active; };
 
-                FeedDesc feeds[9] = {
-                    { "##tile0", "Output RGBA",     gpu.GetOutputRgbaSRV(), gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard && settings.bgEffect == BackgroundEffect::RemoveBg, isLive(SpoutFeedId::Rgba) },
-                    { "##tile1", "IR + Alpha",      gpu.GetIrRgbaSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::IrRgba) },
-                    { "##tile2", "Depth + Alpha",   gpu.GetDepthRgbaSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::DepthRgba) },
-                    { "##tile3", "Color (Raw)",     gpu.GetColorSRV(),      KinectCapture::kColorWidth, KinectCapture::kColorHeight, TileCoordSpace::ColorRaw,    false,                                             isLive(SpoutFeedId::Color) },
-                    { "##tile4", "Active IR (Raw)", gpu.GetIrRawSRV(),      KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Ir) },
-                    { "##tile5", "Depth (Raw)",     gpu.GetDepthVisSRV(),   KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Depth) },
-                    { "##tile6", "Mask Matte",      gpu.GetMaskMatteSRV(),  gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   false,                                             isLive(SpoutFeedId::Mask) },
-                    { "##tile7", "Packed Sensors",  gpu.GetSensorsSRV(),    gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   false,                                             isLive(SpoutFeedId::Sensors) },
-                    { "##tile8", "Hybrid IR+RGB",   gpu.GetHybridSRV(),     gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard && settings.hybridApplyMask, isLive(SpoutFeedId::Hybrid) },
+                FeedDesc feeds[7] = {
+                    { "##tile0", "Output RGBA",     gpu.GetOutputRgbaSRV(),   gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard && settings.bgEffect == BackgroundEffect::RemoveBg, isLive(SpoutFeedId::Rgba) },
+                    { "##tile1", "IR + Alpha",      gpu.GetIrRgbaSRV(),       gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::IrRgba) },
+                    { "##tile2", "Depth + Alpha",   gpu.GetDepthRgbaSRV(),    gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   settings.showCheckerboard,                         isLive(SpoutFeedId::DepthRgba) },
+                    { "##tile3", "Color (Raw)",     gpu.GetColorSRV(),        KinectCapture::kColorWidth, KinectCapture::kColorHeight, TileCoordSpace::ColorRaw,    false,                                             isLive(SpoutFeedId::Color) },
+                    { "##tile4", "Active IR (Raw)", gpu.GetIrRawSRV(),        KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Ir) },
+                    { "##tile5", "Depth (Raw)",     gpu.GetDepthPreviewSRV(), KinectCapture::kDepthWidth, KinectCapture::kDepthHeight, TileCoordSpace::DepthNative, false,                                             isLive(SpoutFeedId::Depth) },
+                    { "##tile6", "Mask Matte",      gpu.GetMaskMatteSRV(),    gpu.GetOutputWidth(),       gpu.GetOutputHeight(),       TileCoordSpace::Processed,   false,                                             isLive(SpoutFeedId::Mask) },
                 };
 
                 if (settings.viewMode == StudioViewMode::SingleHero)
                 {
-                    int idx = std::clamp(settings.heroFeedIndex, 0, 8);
+                    int idx = std::clamp(settings.heroFeedIndex, 0, 6);
                     bool dbl = false, strokeDone = false;
                     DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, gridAvail, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
                     if (strokeDone)
@@ -1106,29 +1117,44 @@ StudioActions StudioUI::Render(
                     if (dbl)
                         settings.viewMode = StudioViewMode::Grid2x2;
                 }
-                else if (settings.viewMode == StudioViewMode::Grid3x3All)
+                else if (settings.viewMode == StudioViewMode::GridAllFeeds)
                 {
+                    // Clean 2-row layout: top row = 4 processed feeds, bottom row = 3 raw native sensor feeds
                     const float gapX = ImGui::GetStyle().ItemSpacing.x;
                     const float gapY = ImGui::GetStyle().ItemSpacing.y;
-                    const ImVec2 cellSize(
-                        std::max(10.0f, (gridAvail.x - gapX * 2.0f) / 3.0f),
-                        std::max(10.0f, (gridAvail.y - gapY * 2.0f) / 3.0f));
+                    const float rowH = std::max(10.0f, (gridAvail.y - gapY) * 0.5f);
+                    const ImVec2 topCell(std::max(10.0f, (gridAvail.x - gapX * 3.0f) * 0.25f), rowH);
+                    const ImVec2 botCell(std::max(10.0f, (gridAvail.x - gapX * 2.0f) / 3.0f), rowH);
 
-                    for (int r = 0; r < 3; ++r)
+                    const int topOrder[4] = { 0, 1, 2, 6 };
+                    for (int c = 0; c < 4; ++c)
                     {
-                        for (int c = 0; c < 3; ++c)
+                        const int idx = topOrder[c];
+                        if (c > 0) ImGui::SameLine();
+                        bool dbl = false, strokeDone = false;
+                        DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, topCell, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
+                        if (strokeDone)
+                            actions.requestSaveVisMask = true;
+                        if (dbl)
                         {
-                            int idx = r * 3 + c;
-                            if (c > 0) ImGui::SameLine();
-                            bool dbl = false, strokeDone = false;
-                            DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, cellSize, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
-                            if (strokeDone)
-                                actions.requestSaveVisMask = true;
-                            if (dbl)
-                            {
-                                settings.heroFeedIndex = idx;
-                                settings.viewMode = StudioViewMode::SingleHero;
-                            }
+                            settings.heroFeedIndex = idx;
+                            settings.viewMode = StudioViewMode::SingleHero;
+                        }
+                    }
+
+                    const int botOrder[3] = { 3, 4, 5 };
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const int idx = botOrder[c];
+                        if (c > 0) ImGui::SameLine();
+                        bool dbl = false, strokeDone = false;
+                        DrawFeedTile(feeds[idx].id, feeds[idx].title, feeds[idx].srv, feeds[idx].w, feeds[idx].h, feeds[idx].space, botCell, feeds[idx].checker, feeds[idx].live, settings, gpu, kinect, snapshot, dbl, strokeDone, dpiScale);
+                        if (strokeDone)
+                            actions.requestSaveVisMask = true;
+                        if (dbl)
+                        {
+                            settings.heroFeedIndex = idx;
+                            settings.viewMode = StudioViewMode::SingleHero;
                         }
                     }
                 }
@@ -1611,14 +1637,16 @@ StudioActions StudioUI::Render(
                     ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "Track Failures: %u", fusion.consecutiveTrackFailures);
 
                 ImGui::Spacing();
-                ImGui::BeginDisabled(!fusion.volumeActive || fusion.framesIntegrated == 0);
+                ImGui::BeginDisabled(!fusion.volumeActive || fusion.framesIntegrated == 0 || fusion.exportInProgress);
                 const float halfW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                if (ImGui::Button("Export .PLY", ImVec2(halfW, 30.0f * dpiScale)))
+                if (ImGui::Button(fusion.exportInProgress ? "Exporting..." : "Export .PLY", ImVec2(halfW, 30.0f * dpiScale)))
                     actions.requestFusionExportPly = true;
                 ImGui::SameLine();
-                if (ImGui::Button("Export .OBJ", ImVec2(halfW, 30.0f * dpiScale)))
+                if (ImGui::Button(fusion.exportInProgress ? "Exporting..." : "Export .OBJ", ImVec2(halfW, 30.0f * dpiScale)))
                     actions.requestFusionExportObj = true;
                 ImGui::EndDisabled();
+                if (fusion.exportInProgress)
+                    ImGui::TextColored(ImVec4(0.96f, 0.78f, 0.25f, 1.0f), "Writing mesh file in background...");
 
                 if (ImGui::Button("Open Scans Folder", ImVec2(-1, 26.0f * dpiScale)))
                     actions.requestFusionOpenScans = true;

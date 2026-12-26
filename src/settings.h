@@ -59,22 +59,16 @@ struct CameraControlSettings
 
 enum class StudioViewMode : int
 {
-    Grid2x2    = 0, // Primary 2x2: Output RGBA, Color, IR+Alpha, Depth+Alpha
-    Grid3x3All = 1, // All 9 feeds
-    SingleHero = 2
+    Grid2x2      = 0, // Primary 2x2: Output RGBA, Color, IR+Alpha, Depth+Alpha
+    GridAllFeeds = 1, // All 7 live feeds
+    SingleHero   = 2
 };
 
 enum class DepthFeedStyle : int
 {
     GrayscaleNearWhite = 0, // BGRA8: Near=1.0, Far=0.0
     Colormap           = 1, // BGRA8: cyan-teal-amber preview colormap
-    Raw16Bit           = 2  // RGBA16_UNORM: mm/65535 precision for TouchDesigner
-};
-
-enum class SensorsPackMode : int
-{
-    DepthIrMaskOpaque = 0, // R=Depth(0..1), G=Active IR, B=Body Mask, A=1.0
-    Depth16HiLoIrMask = 1  // R=Depth16 Hi byte, G=Depth16 Lo byte, B=Active IR, A=Body Mask
+    Raw16Bit           = 2  // RGBA16_UNORM: mm/65535 precision for TouchDesigner (kinect_v2_depth only)
 };
 
 enum class NdiFeedSource : int
@@ -127,18 +121,16 @@ struct AppSettings
     bool UsesDepthMapping() const { return outputResolution != OutputResolution::Native_512x424; }
     void GetOutputDimensions(uint32_t& outW, uint32_t& outH) const;
 
-    // Spout2 DX11 primary keyed RGBA senders (default ON)
+    // Spout2 DX11 primary keyed RGBA senders (only kinect_v2_rgba ON by default)
     bool spoutRgbaEnabled      = true;  // kinect_v2_rgba
-    bool spoutIrRgbaEnabled    = true;  // kinect_v2_ir_rgba
-    bool spoutDepthRgbaEnabled = true;  // kinect_v2_depth_rgba
+    bool spoutIrRgbaEnabled    = false; // kinect_v2_ir_rgba
+    bool spoutDepthRgbaEnabled = false; // kinect_v2_depth_rgba
 
     // Spout2 DX11 specialty / advanced senders (default OFF)
     bool spoutColorEnabled     = false; // kinect_v2_color
     bool spoutIrEnabled        = false; // kinect_v2_ir
     bool spoutDepthEnabled     = false; // kinect_v2_depth
     bool spoutMaskEnabled      = false; // kinect_v2_mask
-    bool spoutSensorsEnabled   = false; // kinect_v2_sensors
-    bool spoutHybridEnabled    = false; // kinect_v2_hybrid
     bool spout3dEnabled        = false; // kinect_v2_3d
 
     // NDI 6 Output
@@ -146,11 +138,7 @@ struct AppSettings
     NdiFeedSource ndiFeedSource = NdiFeedSource::OutputLayer;
 
     // Multi-feed formatting
-    DepthFeedStyle  depthFeedStyle        = DepthFeedStyle::GrayscaleNearWhite;
-    SensorsPackMode sensorsPackMode       = SensorsPackMode::DepthIrMaskOpaque;
-    float           hybridIrBlend         = 0.85f;
-    float           hybridChromaBoost     = 1.15f;
-    bool            hybridApplyMask       = false;
+    DepthFeedStyle depthFeedStyle = DepthFeedStyle::GrayscaleNearWhite;
 
     // Hardware Color Camera Exposure (NuiSensorLib) — defaults to Semi-Auto 30 FPS lock
     HardwareExposureMode hwExposureMode = HardwareExposureMode::SemiAuto;
@@ -182,11 +170,12 @@ struct AppSettings
         return c;
     }
 
-    // HLSL Compute Depth Cleanup
+    // HLSL Compute Depth & BodyIndex Cleanup
     bool  depthCleanupEnabled = true;
     float temporalEma = 0.45f;
     float temporalJumpMm = 120.0f;
     int   dirtyDepthHoldFrames = 3;
+    int   bodyIndexHoldFrames = 2;
     bool  holeCloseEnabled = true;
     bool  bilateralEnabled = true;
     float bilateralSigmaRangeMm = 45.0f;
@@ -223,7 +212,7 @@ struct AppSettings
 
     // UI
     StudioViewMode viewMode = StudioViewMode::Grid2x2;
-    int  heroFeedIndex = 0; // 0..8 across all 9 feeds
+    int  heroFeedIndex = 0; // 0..6 across all 7 live feeds
     bool showCheckerboard = true;
     bool showSkeletonOverlay = true;
     bool showPixelProbe = true;

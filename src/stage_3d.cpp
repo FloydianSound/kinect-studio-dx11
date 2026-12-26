@@ -209,6 +209,8 @@ void Stage3D::Shutdown()
     m_width = 0;
     m_height = 0;
     m_previewUsesOutput = false;
+    m_hasRenderedOnce = false;
+    m_lastRenderKey.clear();
     m_camTableSRV.Reset();
     m_camTableTex.Reset();
     m_depthReadWrite.Reset();
@@ -339,13 +341,13 @@ bool Stage3D::CreateResources(D3D11Context& d3d)
     if (FAILED(dev->CreateTexture2D(&lutDesc, &lutInit, &m_camTableTex))) return false;
     if (FAILED(dev->CreateShaderResourceView(m_camTableTex.Get(), nullptr, &m_camTableSRV))) return false;
 
-    // Initial default render targets (1920x1080); resized dynamically to match AppSettings::GetOutputDimensions
-    return EnsureRenderTargets(d3d, 1920, 1080);
+    // Render targets are lazy-allocated on first Stage3D::Render() (0 MB VRAM if 3D is never used)
+    return true;
 }
 
 bool Stage3D::EnsureRenderTargets(D3D11Context& d3d, uint32_t w, uint32_t h)
 {
-    if (w == m_width && h == m_height && m_rtTex && m_previewTex && m_dsTex)
+    if (w == m_width && h == m_height && m_rtTex && m_dsTex)
         return true;
 
     m_dsDSV.Reset();
@@ -375,11 +377,6 @@ bool Stage3D::EnsureRenderTargets(D3D11Context& d3d, uint32_t w, uint32_t h)
     if (FAILED(dev->CreateRenderTargetView(m_rtTex.Get(), nullptr, &m_rtRTV))) return false;
     if (FAILED(dev->CreateShaderResourceView(m_rtTex.Get(), nullptr, &m_rtSRV))) return false;
 
-    // Preview render target (BGRA8) — receives gizmos when stage3dOutputGizmos == false
-    if (FAILED(dev->CreateTexture2D(&rtDesc, nullptr, &m_previewTex))) return false;
-    if (FAILED(dev->CreateRenderTargetView(m_previewTex.Get(), nullptr, &m_previewRTV))) return false;
-    if (FAILED(dev->CreateShaderResourceView(m_previewTex.Get(), nullptr, &m_previewSRV))) return false;
-
     // Depth stencil target (D24S8)
     D3D11_TEXTURE2D_DESC dtDesc{};
     dtDesc.Width = w;
@@ -395,6 +392,31 @@ bool Stage3D::EnsureRenderTargets(D3D11Context& d3d, uint32_t w, uint32_t h)
 
     m_width = w;
     m_height = h;
+    m_hasRenderedOnce = false;
+    return true;
+}
+
+bool Stage3D::EnsurePreviewTarget(D3D11Context& d3d, uint32_t w, uint32_t h)
+{
+    if (m_previewTex && m_previewRTV && m_previewSRV)
+        return true;
+
+    auto* dev = d3d.GetDevice();
+    if (!dev || w == 0 || h == 0)
+        return false;
+
+    D3D11_TEXTURE2D_DESC rtDesc{};
+    rtDesc.Width = w;
+    rtDesc.Height = h;
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&rtDesc, nullptr, &m_previewTex))) return false;
+    if (FAILED(dev->CreateRenderTargetView(m_previewTex.Get(), nullptr, &m_previewRTV))) return false;
+    if (FAILED(dev->CreateShaderResourceView(m_previewTex.Get(), nullptr, &m_previewSRV))) return false;
     return true;
 }
 
@@ -419,6 +441,8 @@ void Stage3D::EstimateRansacFloor(const KinectFrameSnapshot& snap)
             const float z = static_cast<float>(dmm) * 0.001f;
             const float lx = snap.cameraSpaceTableRG32[i * 2];
             const float ly = snap.cameraSpaceTableRG32[i * 2 + 1];
+            if (!std::isfinite(lx) || !std::isfinite(ly))
+                continue;
             pts.push_back({ lx * z, ly * z, z });
         }
     }
@@ -472,8 +496,14 @@ bool Stage3D::Render(
     const GpuPipeline& gpu,
     const KinectFrameSnapshot& snap,
     const HdFaceSnapshot& hdFace,
-    const AppSettings& settings)
+    const AppSettings& settings,
+    bool previewTabOpen,
+    bool sensorUpdated,
+    bool* outRendered)
 {
+    if (outRendered)
+        *outRendered = false;
+
     auto* ctx = d3d.GetContext();
     if (!ctx)
         return false;
@@ -491,6 +521,74 @@ bool Stage3D::Render(
             snap.cameraSpaceTableRG32.data(),
             KinectCapture::kDepthWidth * 2 * sizeof(float), 0);
     }
+
+    // Dirty-gate: skip full 3D draw & copy on idle 60 Hz UI ticks between 30 Hz sensor frames
+    struct Stage3DRenderKey
+    {
+        uint32_t w, h;
+        float yaw, pitch, dist, target[3];
+        int stride, colorMode;
+        float pointSizeMm, minDepthMm, maxDepthMm, irGain;
+        float pointColor[3], gradNear[3], gradMid[3], gradFar[3];
+        float floorHeightTrim, floorYawTrim;
+        uint32_t flags;
+        uint64_t audioFrame;
+        float faceYaw, facePitch, faceRoll;
+        int trackedBodies;
+        float sdkFloor[4];
+    };
+    Stage3DRenderKey key{};
+    key.w = targetW;
+    key.h = targetH;
+    key.yaw = settings.cam3dYawDeg;
+    key.pitch = settings.cam3dPitchDeg;
+    key.dist = settings.cam3dDistance;
+    std::memcpy(key.target, settings.cam3dTarget, sizeof(key.target));
+    key.stride = settings.stage3dStride;
+    key.colorMode = static_cast<int>(settings.stage3dColorMode);
+    key.pointSizeMm = settings.stage3dPointSizeMm;
+    key.minDepthMm = settings.minDepthMm;
+    key.maxDepthMm = settings.maxDepthMm;
+    key.irGain = settings.irPreviewGain;
+    std::memcpy(key.pointColor, settings.stage3dPointColor, sizeof(key.pointColor));
+    std::memcpy(key.gradNear, settings.stage3dGradNear, sizeof(key.gradNear));
+    std::memcpy(key.gradMid, settings.stage3dGradMid, sizeof(key.gradMid));
+    std::memcpy(key.gradFar, settings.stage3dGradFar, sizeof(key.gradFar));
+    key.floorHeightTrim = settings.stage3dFloorHeightTrim;
+    key.floorYawTrim = settings.stage3dFloorYawTrimDeg;
+    key.flags = (settings.stage3dSphereImpostor ? 1u : 0u) |
+                (settings.stage3dTransparentBg ? 2u : 0u) |
+                (settings.stage3dForegroundOnly ? 4u : 0u) |
+                (settings.stage3dFloorLevelEnabled ? 8u : 0u) |
+                (settings.stage3dUseSdkFloor ? 16u : 0u) |
+                (settings.stage3dGizmoGrid ? 32u : 0u) |
+                (settings.stage3dGizmoFrustum ? 64u : 0u) |
+                (settings.stage3dGizmoSkeleton ? 128u : 0u) |
+                (settings.stage3dGizmoMicField ? 256u : 0u) |
+                (settings.stage3dGizmoHdFace ? 512u : 0u) |
+                (settings.stage3dOutputGizmos ? 1024u : 0u) |
+                (previewTabOpen ? 2048u : 0u) |
+                (hdFace.faceTracked ? 4096u : 0u) |
+                (snap.hasFloorClipPlane ? 8192u : 0u);
+    const bool drawGizmos = previewTabOpen || settings.stage3dOutputGizmos;
+    key.audioFrame = (drawGizmos && settings.stage3dGizmoMicField) ? snap.audio.frameCount : 0u;
+    key.faceYaw   = (drawGizmos && settings.stage3dGizmoHdFace && hdFace.faceTracked) ? hdFace.yawDeg : 0.0f;
+    key.facePitch = (drawGizmos && settings.stage3dGizmoHdFace && hdFace.faceTracked) ? hdFace.pitchDeg : 0.0f;
+    key.faceRoll  = (drawGizmos && settings.stage3dGizmoHdFace && hdFace.faceTracked) ? hdFace.rollDeg : 0.0f;
+    key.trackedBodies = snap.trackedBodies;
+    if (snap.hasFloorClipPlane)
+        std::memcpy(key.sdkFloor, snap.floorClipPlane, sizeof(key.sdkFloor));
+
+    const bool keyChanged = !m_hasRenderedOnce ||
+        m_lastRenderKey.size() != sizeof(key) ||
+        std::memcmp(m_lastRenderKey.data(), &key, sizeof(key)) != 0;
+
+    if (!keyChanged && !sensorUpdated && !snap.hasNewCameraTable && !m_requestRansac)
+        return true;
+
+    m_lastRenderKey.resize(sizeof(key));
+    std::memcpy(m_lastRenderKey.data(), &key, sizeof(key));
+    m_hasRenderedOnce = true;
 
     // 4-DOF floor leveling
     if (m_requestRansac || (settings.stage3dFloorLevelEnabled && !settings.stage3dUseSdkFloor && !m_hasRansacFloor && snap.hasNewDepth))
@@ -641,8 +739,10 @@ bool Stage3D::Render(
     ID3D11ShaderResourceView* nullSrvs[6]{};
     ctx->VSSetShaderResources(0, 6, nullSrvs);
 
-    // 2. Build & Draw 3D Gizmos
+    // 2. Build & Draw 3D Gizmos (skipped entirely if preview tab is closed and output gizmos are OFF)
     m_gizmoVerts.clear();
+    if (drawGizmos)
+    {
     auto pushLine = [&](Vec3 a, Vec3 b, float r, float g, float bl, float al) {
         if (m_gizmoVerts.size() + 2 > kMaxGizmoVertices) return;
         m_gizmoVerts.push_back({ a.x, a.y, a.z, r, g, bl, al });
@@ -768,17 +868,20 @@ bool Stage3D::Render(
             pushLine(p2, p0, 0.30f, 0.98f, 0.68f, 0.55f);
         }
     }
+    } // if (drawGizmos)
 
-    // Route gizmos either directly onto Spout/NDI output or onto preview-only copy
-    m_previewUsesOutput = settings.stage3dOutputGizmos;
-    if (!m_previewUsesOutput)
+    // Route gizmos either directly onto Spout/NDI output or onto preview-only copy.
+    // Skip m_previewTex allocation & 1080p CopyResource when no gizmos are drawn or preview tab is closed!
+    const bool needSeparatePreview = previewTabOpen && !settings.stage3dOutputGizmos && !m_gizmoVerts.empty();
+    m_previewUsesOutput = !needSeparatePreview;
+    if (needSeparatePreview && EnsurePreviewTarget(d3d, m_width, m_height))
     {
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         ctx->CopyResource(m_previewTex.Get(), m_rtTex.Get());
         ctx->OMSetRenderTargets(1, m_previewRTV.GetAddressOf(), m_dsDSV.Get());
     }
 
-    if (!m_gizmoVerts.empty())
+    if (!m_gizmoVerts.empty() && (settings.stage3dOutputGizmos || !m_previewUsesOutput))
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(m_gizmoVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -801,5 +904,7 @@ bool Stage3D::Render(
     // Unbind RTV/DSV so SRV can be read safely by ImGui/Spout2/NDI
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     ctx->OMSetBlendState(m_blendOpaque.Get(), blendFactor, 0xFFFFFFFF);
+    if (outRendered)
+        *outRendered = true;
     return true;
 }

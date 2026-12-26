@@ -81,8 +81,6 @@ bool LoadSettings(AppSettings& s)
         s.spoutIrEnabled        = j.value("spoutIrEnabled", s.spoutIrEnabled);
         s.spoutDepthEnabled     = j.value("spoutDepthEnabled", s.spoutDepthEnabled);
         s.spoutMaskEnabled      = j.value("spoutMaskEnabled", s.spoutMaskEnabled);
-        s.spoutSensorsEnabled   = j.value("spoutSensorsEnabled", s.spoutSensorsEnabled);
-        s.spoutHybridEnabled    = j.value("spoutHybridEnabled", s.spoutHybridEnabled);
         s.spout3dEnabled        = j.value("spout3dEnabled", s.spout3dEnabled);
 
         s.ndiEnabled = j.value("ndiEnabled", s.ndiEnabled);
@@ -91,11 +89,6 @@ bool LoadSettings(AppSettings& s)
 
         int depthStyle = std::clamp(j.value("depthFeedStyle", static_cast<int>(s.depthFeedStyle)), 0, 2);
         s.depthFeedStyle = static_cast<DepthFeedStyle>(depthStyle);
-        int packMode = std::clamp(j.value("sensorsPackMode", static_cast<int>(s.sensorsPackMode)), 0, 1);
-        s.sensorsPackMode = static_cast<SensorsPackMode>(packMode);
-        s.hybridIrBlend = std::clamp(j.value("hybridIrBlend", s.hybridIrBlend), 0.0f, 1.0f);
-        s.hybridChromaBoost = std::clamp(j.value("hybridChromaBoost", s.hybridChromaBoost), 0.0f, 2.0f);
-        s.hybridApplyMask = j.value("hybridApplyMask", s.hybridApplyMask);
 
         int hwExp = std::clamp(j.value("hwExposureMode", static_cast<int>(s.hwExposureMode)), 0, 2);
         s.hwExposureMode = static_cast<HardwareExposureMode>(hwExp);
@@ -115,6 +108,7 @@ bool LoadSettings(AppSettings& s)
         s.temporalEma = std::clamp(j.value("temporalEma", s.temporalEma), 0.0f, 0.9f);
         s.temporalJumpMm = std::clamp(j.value("temporalJumpMm", s.temporalJumpMm), 20.0f, 500.0f);
         s.dirtyDepthHoldFrames = std::clamp(j.value("dirtyDepthHoldFrames", s.dirtyDepthHoldFrames), 0, 8);
+        s.bodyIndexHoldFrames = std::clamp(j.value("bodyIndexHoldFrames", s.bodyIndexHoldFrames), 0, 8);
         s.holeCloseEnabled = j.value("holeCloseEnabled", s.holeCloseEnabled);
         s.bilateralEnabled = j.value("bilateralEnabled", s.bilateralEnabled);
         s.bilateralSigmaRangeMm = std::clamp(j.value("bilateralSigmaRangeMm", s.bilateralSigmaRangeMm), 10.0f, 150.0f);
@@ -160,7 +154,7 @@ bool LoadSettings(AppSettings& s)
         {
             s.viewMode = j.value("singleHeroView", false) ? StudioViewMode::SingleHero : StudioViewMode::Grid2x2;
         }
-        s.heroFeedIndex = std::clamp(j.value("heroFeedIndex", s.heroFeedIndex), 0, 8);
+        s.heroFeedIndex = std::clamp(j.value("heroFeedIndex", s.heroFeedIndex), 0, 6);
         s.showCheckerboard = j.value("showCheckerboard", s.showCheckerboard);
         s.showSkeletonOverlay = j.value("showSkeletonOverlay", s.showSkeletonOverlay);
         s.showPixelProbe = j.value("showPixelProbe", s.showPixelProbe);
@@ -242,16 +236,10 @@ bool SaveSettings(const AppSettings& s)
         {"spoutIrEnabled", s.spoutIrEnabled},
         {"spoutDepthEnabled", s.spoutDepthEnabled},
         {"spoutMaskEnabled", s.spoutMaskEnabled},
-        {"spoutSensorsEnabled", s.spoutSensorsEnabled},
-        {"spoutHybridEnabled", s.spoutHybridEnabled},
         {"spout3dEnabled", s.spout3dEnabled},
         {"ndiEnabled", s.ndiEnabled},
         {"ndiFeedSource", static_cast<int>(s.ndiFeedSource)},
         {"depthFeedStyle", static_cast<int>(s.depthFeedStyle)},
-        {"sensorsPackMode", static_cast<int>(s.sensorsPackMode)},
-        {"hybridIrBlend", s.hybridIrBlend},
-        {"hybridChromaBoost", s.hybridChromaBoost},
-        {"hybridApplyMask", s.hybridApplyMask},
         {"hwExposureMode", static_cast<int>(s.hwExposureMode)},
         {"hwExposureCompensation", s.hwExposureCompensation},
         {"hwSemiAutoExposure", s.hwSemiAutoExposure},
@@ -267,6 +255,7 @@ bool SaveSettings(const AppSettings& s)
         {"temporalEma", s.temporalEma},
         {"temporalJumpMm", s.temporalJumpMm},
         {"dirtyDepthHoldFrames", s.dirtyDepthHoldFrames},
+        {"bodyIndexHoldFrames", s.bodyIndexHoldFrames},
         {"holeCloseEnabled", s.holeCloseEnabled},
         {"bilateralEnabled", s.bilateralEnabled},
         {"bilateralSigmaRangeMm", s.bilateralSigmaRangeMm},

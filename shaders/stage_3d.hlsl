@@ -109,7 +109,7 @@ PSPointIn VSPointCloud(uint vertId : SV_VertexID, uint instId : SV_InstanceID)
             cp.x >= 0.0 && cp.x < gColorSize.x &&
             cp.y >= 0.0 && cp.y < gColorSize.y)
         {
-            float2 cuv = cp / gColorSize;
+            float2 cuv = (cp + 0.5) / gColorSize;
             col = ColorTex.SampleLevel(LinearClamp, cuv, 0).rgb;
         }
         else

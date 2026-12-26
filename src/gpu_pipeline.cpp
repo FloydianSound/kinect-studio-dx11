@@ -25,7 +25,8 @@ namespace
 
         float    bilateralStrength;
         uint32_t cleanupEnabled;
-        float    pad[2];
+        float    bodyHoldFrames;
+        float    pad;
     };
 
     struct alignas(16) GreenscreenCBData
@@ -54,22 +55,27 @@ namespace
         float gain;
         float irPreviewGain;
         int   depthFeedStyle;
-        int   sensorsPackMode;
-
-        float hybridIrBlend;
-        float hybridChromaBoost;
-        int   hybridApplyMask;
-        float pad2;
+        int   visMaskEnabled;
 
         float customUvScale[2];
         float customUvOffset[2];
 
-        int   visMaskEnabled;
         int   bgEffect;
+        float padBg;
         float invBgSize[2];
 
         float bgSolidColor[3];
         float pad4;
+    };
+
+    struct GsPipelineStateKey
+    {
+        GreenscreenCBData cb;
+        uint32_t outW;
+        uint32_t outH;
+        int maskBlurPasses;
+        int rgbEdgeSnapEnabled;
+        int bgBlurPasses;
     };
 
     static_assert(sizeof(DepthCleanupCBData) % 16 == 0, "DepthCleanupCBData must be 16-byte aligned");
@@ -154,8 +160,7 @@ bool GpuPipeline::Initialize(D3D11Context& d3d, const std::filesystem::path& sha
         return false;
     if (!CreateFixedResources(d3d))
         return false;
-    if (!EnsureOutputResources(d3d, 1920, 1080))
-        return false;
+    // Output dimensions are set lazily on first UpdateAndExecute (0 wasted VRAM for disabled feeds)
     return true;
 }
 
@@ -164,6 +169,7 @@ void GpuPipeline::Shutdown()
     m_csTemporal.Reset();
     m_csHoleClose.Reset();
     m_csBilateral.Reset();
+    m_csBodyIndexHold.Reset();
 
     m_vsFullscreen.Reset();
     m_psBuildMask.Reset();
@@ -173,14 +179,13 @@ void GpuPipeline::Shutdown()
     m_psBgDownsample.Reset();
     m_psBgBlur.Reset();
     m_psComposite.Reset();
-    m_psPreviewDepth.Reset();
     m_psIrRaw.Reset();
     m_psDepthRaw.Reset();
     m_psIrRgba.Reset();
     m_psDepthRgba.Reset();
     m_psMaskMatte.Reset();
-    m_psPackedSensors.Reset();
-    m_psHybridIrRgb.Reset();
+    m_psVisOverlayProc.Reset();
+    m_psVisOverlayNative.Reset();
 
     m_cbDepthCleanup.Reset();
     m_cbGreenscreen.Reset();
@@ -192,7 +197,7 @@ void GpuPipeline::Shutdown()
 
     m_colorSRV.Reset(); m_colorTex.Reset();
     m_rawDepthSRV.Reset(); m_rawDepthTex.Reset();
-    m_irSRV.Reset(); m_irTex.Reset();
+    m_irUintSRV.Reset(); m_irUnormSRV.Reset(); m_irTex.Reset();
     m_bodyIndexSRV.Reset(); m_bodyIndexTex.Reset();
     m_depthMapSRV.Reset(); m_depthMapTex.Reset();
     m_colorMapSRV.Reset(); m_colorMapTex.Reset();
@@ -203,31 +208,50 @@ void GpuPipeline::Shutdown()
         m_temporalUAV[i].Reset();
         m_temporalSRV[i].Reset();
         m_temporalTex[i].Reset();
+
+        m_bodyTemporalUAV[i].Reset();
+        m_bodyTemporalSRV[i].Reset();
+        m_bodyTemporalTex[i].Reset();
     }
     m_holeClosedUAV.Reset(); m_holeClosedSRV.Reset(); m_holeClosedTex.Reset();
     m_cleanDepthUAV.Reset(); m_cleanDepthSRV.Reset(); m_cleanDepthTex.Reset();
 
-    m_depthVisRTV.Reset(); m_depthVisSRV.Reset(); m_depthVisTex.Reset();
     m_irRawRTV.Reset(); m_irRawSRV.Reset(); m_irRawTex.Reset();
     m_depthRaw8RTV.Reset(); m_depthRaw8SRV.Reset(); m_depthRaw8Tex.Reset();
     m_depthRaw16RTV.Reset(); m_depthRaw16SRV.Reset(); m_depthRaw16Tex.Reset();
+    m_visOverlayNativeRTV.Reset(); m_visOverlayNativeSRV.Reset(); m_visOverlayNativeTex.Reset();
 
     m_maskPingRTV.Reset(); m_maskPingSRV.Reset(); m_maskPingTex.Reset();
     m_maskPongRTV.Reset(); m_maskPongSRV.Reset(); m_maskPongTex.Reset();
+    m_currMaskSRV = nullptr;
     m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
     m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
+    m_currBgSRV = nullptr;
     m_bgWidth = 0;
     m_bgHeight = 0;
     m_outputRgbaRTV.Reset(); m_outputRgbaSRV.Reset(); m_outputRgbaTex.Reset();
     m_irRgbaRTV.Reset(); m_irRgbaSRV.Reset(); m_irRgbaTex.Reset();
     m_depthRgbaRTV.Reset(); m_depthRgbaSRV.Reset(); m_depthRgbaTex.Reset();
     m_maskMatteRTV.Reset(); m_maskMatteSRV.Reset(); m_maskMatteTex.Reset();
-    m_sensorsRTV.Reset(); m_sensorsSRV.Reset(); m_sensorsTex.Reset();
-    m_hybridRTV.Reset(); m_hybridSRV.Reset(); m_hybridTex.Reset();
+    m_visOverlayProcRTV.Reset(); m_visOverlayProcSRV.Reset(); m_visOverlayProcTex.Reset();
 
     m_outWidth = 0;
     m_outHeight = 0;
     m_depthInitialized = false;
+    m_bodyInitialized = false;
+    m_hasLastDepthKey = false;
+    m_hasLastGsKey = false;
+    m_maskValid = false;
+    m_bgValid = false;
+    m_validOutputRgba = false;
+    m_validIrRgba = false;
+    m_validDepthRgba = false;
+    m_validMaskMatte = false;
+    m_validVisOverlayProc = false;
+    m_validIrRaw = false;
+    m_validDepthRaw8 = false;
+    m_validDepthRaw16 = false;
+    m_validVisOverlayNative = false;
 }
 
 bool GpuPipeline::CompileShaders(D3D11Context& d3d, const std::filesystem::path& shaderDir)
@@ -250,27 +274,30 @@ bool GpuPipeline::CompileShaders(D3D11Context& d3d, const std::filesystem::path&
         FAILED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &m_csBilateral)))
         return false;
 
+    if (!CompileShaderFile(d3d, depthPath, "CSBodyIndexHold", "cs_5_0", blob) ||
+        FAILED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &m_csBodyIndexHold)))
+        return false;
+
     if (!CompileShaderFile(d3d, gsPath, "VSFullscreen", "vs_5_0", blob) ||
         FAILED(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &m_vsFullscreen)))
         return false;
 
     struct PsEntry { const char* name; ComPtr<ID3D11PixelShader>* target; };
     PsEntry entries[] = {
-        { "PSBuildMask",     &m_psBuildMask },
-        { "PSMaskChoke",     &m_psMaskChoke },
-        { "PSGaussianBlur",  &m_psGaussianBlur },
-        { "PSRgbEdgeSnap",   &m_psRgbEdgeSnap },
-        { "PSBgDownsample",  &m_psBgDownsample },
-        { "PSBgBlur",        &m_psBgBlur },
-        { "PSComposite",     &m_psComposite },
-        { "PSPreviewDepth",  &m_psPreviewDepth },
-        { "PSIrRaw",         &m_psIrRaw },
-        { "PSDepthRaw",      &m_psDepthRaw },
-        { "PSIrRgba",        &m_psIrRgba },
-        { "PSDepthRgba",     &m_psDepthRgba },
-        { "PSMaskMatte",     &m_psMaskMatte },
-        { "PSPackedSensors", &m_psPackedSensors },
-        { "PSHybridIrRgb",   &m_psHybridIrRgb },
+        { "PSBuildMask",            &m_psBuildMask },
+        { "PSMaskChoke",            &m_psMaskChoke },
+        { "PSGaussianBlur",         &m_psGaussianBlur },
+        { "PSRgbEdgeSnap",          &m_psRgbEdgeSnap },
+        { "PSBgDownsample",         &m_psBgDownsample },
+        { "PSBgBlur",               &m_psBgBlur },
+        { "PSComposite",            &m_psComposite },
+        { "PSIrRaw",                &m_psIrRaw },
+        { "PSDepthRaw",             &m_psDepthRaw },
+        { "PSIrRgba",               &m_psIrRgba },
+        { "PSDepthRgba",            &m_psDepthRgba },
+        { "PSMaskMatte",            &m_psMaskMatte },
+        { "PSVisMaskOverlayProc",   &m_psVisOverlayProc },
+        { "PSVisMaskOverlayNative", &m_psVisOverlayNative },
     };
 
     for (auto& e : entries)
@@ -347,7 +374,6 @@ bool GpuPipeline::CreateFixedResources(D3D11Context& d3d)
 
     if (!CreateTex2D(dev, CW, CH, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, m_colorTex, &m_colorSRV) ||
         !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, m_rawDepthTex, &m_rawDepthSRV) ||
-        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, m_irTex, &m_irSRV) ||
         !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, m_bodyIndexTex, &m_bodyIndexSRV) ||
         !CreateTex2D(dev, CW, CH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, m_depthMapTex, &m_depthMapSRV) ||
         !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, m_colorMapTex, &m_colorMapSRV) ||
@@ -355,6 +381,42 @@ bool GpuPipeline::CreateFixedResources(D3D11Context& d3d)
     {
         d3d.RecordError("Failed to create Kinect input textures");
         return false;
+    }
+
+    // Create IR texture as R16_TYPELESS with both R16_UINT (Stage3D) and R16_UNORM (bilinear greenscreen) SRVs
+    {
+        D3D11_TEXTURE2D_DESC irDesc{};
+        irDesc.Width = DW;
+        irDesc.Height = DH;
+        irDesc.MipLevels = 1;
+        irDesc.ArraySize = 1;
+        irDesc.Format = DXGI_FORMAT_R16_TYPELESS;
+        irDesc.SampleDesc.Count = 1;
+        irDesc.Usage = D3D11_USAGE_DEFAULT;
+        irDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&irDesc, nullptr, &m_irTex)))
+        {
+            d3d.RecordError("Failed to create R16_TYPELESS IR texture");
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels = 1;
+
+        srvDesc.Format = DXGI_FORMAT_R16_UINT;
+        if (FAILED(dev->CreateShaderResourceView(m_irTex.Get(), &srvDesc, &m_irUintSRV)))
+        {
+            d3d.RecordError("Failed to create R16_UINT IR SRV");
+            return false;
+        }
+
+        srvDesc.Format = DXGI_FORMAT_R16_UNORM;
+        if (FAILED(dev->CreateShaderResourceView(m_irTex.Get(), &srvDesc, &m_irUnormSRV)))
+        {
+            d3d.RecordError("Failed to create R16_UNORM IR SRV");
+            return false;
+        }
     }
 
     m_visMaskCpu.assign(static_cast<size_t>(DW) * DH * 2, 0);
@@ -378,9 +440,10 @@ bool GpuPipeline::CreateFixedResources(D3D11Context& d3d)
     const UINT csFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     for (int i = 0; i < 2; ++i)
     {
-        if (!CreateTex2D(dev, DW, DH, DXGI_FORMAT_R32G32_FLOAT, csFlags, m_temporalTex[i], &m_temporalSRV[i], nullptr, &m_temporalUAV[i]))
+        if (!CreateTex2D(dev, DW, DH, DXGI_FORMAT_R32G32_FLOAT, csFlags, m_temporalTex[i], &m_temporalSRV[i], nullptr, &m_temporalUAV[i]) ||
+            !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R8G8_UNORM, csFlags, m_bodyTemporalTex[i], &m_bodyTemporalSRV[i], nullptr, &m_bodyTemporalUAV[i]))
         {
-            d3d.RecordError("Failed to create temporal depth state textures");
+            d3d.RecordError("Failed to create temporal cleanup state textures");
             return false;
         }
     }
@@ -392,65 +455,70 @@ bool GpuPipeline::CreateFixedResources(D3D11Context& d3d)
     }
 
     const float zero4[4] = { 0, 0, 0, 0 };
+    const float initBody[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
     d3d.GetContext()->ClearUnorderedAccessViewFloat(m_temporalUAV[0].Get(), zero4);
     d3d.GetContext()->ClearUnorderedAccessViewFloat(m_temporalUAV[1].Get(), zero4);
+    d3d.GetContext()->ClearUnorderedAccessViewFloat(m_bodyTemporalUAV[0].Get(), initBody);
+    d3d.GetContext()->ClearUnorderedAccessViewFloat(m_bodyTemporalUAV[1].Get(), initBody);
     d3d.GetContext()->ClearUnorderedAccessViewFloat(m_holeClosedUAV.Get(), zero4);
     d3d.GetContext()->ClearUnorderedAccessViewFloat(m_cleanDepthUAV.Get(), zero4);
-
-    // Fixed native 512x424 raw specialty & preview textures
-    const UINT rtFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    if (!CreateTex2D(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_depthVisTex, &m_depthVisSRV, &m_depthVisRTV) ||
-        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_irRawTex, &m_irRawSRV, &m_irRawRTV) ||
-        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_depthRaw8Tex, &m_depthRaw8SRV, &m_depthRaw8RTV) ||
-        !CreateTex2D(dev, DW, DH, DXGI_FORMAT_R16G16B16A16_UNORM, rtFlags, m_depthRaw16Tex, &m_depthRaw16SRV, &m_depthRaw16RTV))
-    {
-        d3d.RecordError("Failed to create raw native textures");
-        return false;
-    }
 
     return true;
 }
 
-bool GpuPipeline::EnsureOutputResources(D3D11Context& d3d, uint32_t w, uint32_t h)
+bool GpuPipeline::EnsureLazyRT(
+    ID3D11Device* dev,
+    uint32_t w,
+    uint32_t h,
+    DXGI_FORMAT fmt,
+    ComPtr<ID3D11Texture2D>& tex,
+    ComPtr<ID3D11ShaderResourceView>& srv,
+    ComPtr<ID3D11RenderTargetView>& rtv,
+    bool& outCreated)
 {
-    if (w == m_outWidth && h == m_outHeight && m_outputRgbaTex)
+    outCreated = false;
+    if (tex && srv && rtv)
         return true;
 
+    const UINT rtFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (!CreateTex2D(dev, w, h, fmt, rtFlags, tex, &srv, &rtv))
+        return false;
+
+    outCreated = true;
+    return true;
+}
+
+bool GpuPipeline::EnsureOutputDimensions(D3D11Context& d3d, uint32_t w, uint32_t h)
+{
+    if (w == m_outWidth && h == m_outHeight)
+        return true;
+
+    // Release all output-resolution RTs; only demanded ones will be re-allocated lazily
     m_maskPingRTV.Reset(); m_maskPingSRV.Reset(); m_maskPingTex.Reset();
     m_maskPongRTV.Reset(); m_maskPongSRV.Reset(); m_maskPongTex.Reset();
+    m_currMaskSRV = nullptr;
     m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
     m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
+    m_currBgSRV = nullptr;
     m_outputRgbaRTV.Reset(); m_outputRgbaSRV.Reset(); m_outputRgbaTex.Reset();
     m_irRgbaRTV.Reset(); m_irRgbaSRV.Reset(); m_irRgbaTex.Reset();
     m_depthRgbaRTV.Reset(); m_depthRgbaSRV.Reset(); m_depthRgbaTex.Reset();
     m_maskMatteRTV.Reset(); m_maskMatteSRV.Reset(); m_maskMatteTex.Reset();
-    m_sensorsRTV.Reset(); m_sensorsSRV.Reset(); m_sensorsTex.Reset();
-    m_hybridRTV.Reset(); m_hybridSRV.Reset(); m_hybridTex.Reset();
-
-    ID3D11Device* dev = d3d.GetDevice();
-    const UINT rtFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    const uint32_t bgW = std::max(1u, w / 2u);
-    const uint32_t bgH = std::max(1u, h / 2u);
-
-    if (!CreateTex2D(dev, w, h, DXGI_FORMAT_R16_FLOAT, rtFlags, m_maskPingTex, &m_maskPingSRV, &m_maskPingRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_R16_FLOAT, rtFlags, m_maskPongTex, &m_maskPongSRV, &m_maskPongRTV) ||
-        !CreateTex2D(dev, bgW, bgH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_bgPingTex, &m_bgPingSRV, &m_bgPingRTV) ||
-        !CreateTex2D(dev, bgW, bgH, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_bgPongTex, &m_bgPongSRV, &m_bgPongRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_outputRgbaTex, &m_outputRgbaSRV, &m_outputRgbaRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_irRgbaTex, &m_irRgbaSRV, &m_irRgbaRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_depthRgbaTex, &m_depthRgbaSRV, &m_depthRgbaRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_maskMatteTex, &m_maskMatteSRV, &m_maskMatteRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_sensorsTex, &m_sensorsSRV, &m_sensorsRTV) ||
-        !CreateTex2D(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, rtFlags, m_hybridTex, &m_hybridSRV, &m_hybridRTV))
-    {
-        d3d.RecordError("Failed to create output-resolution textures");
-        return false;
-    }
+    m_visOverlayProcRTV.Reset(); m_visOverlayProcSRV.Reset(); m_visOverlayProcTex.Reset();
 
     m_outWidth = w;
     m_outHeight = h;
-    m_bgWidth = bgW;
-    m_bgHeight = bgH;
+    m_bgWidth = std::max(1u, w / 2u);
+    m_bgHeight = std::max(1u, h / 2u);
+
+    m_maskValid = false;
+    m_bgValid = false;
+    m_validOutputRgba = false;
+    m_validIrRgba = false;
+    m_validDepthRgba = false;
+    m_validMaskMatte = false;
+    m_validVisOverlayProc = false;
+    (void)d3d;
     return true;
 }
 
@@ -603,17 +671,21 @@ bool GpuPipeline::SaveVisibilityMask(const std::filesystem::path& path) const
     return static_cast<bool>(out);
 }
 
-bool GpuPipeline::UpdateAndExecute(
+GpuUpdateResult GpuPipeline::UpdateAndExecute(
     D3D11Context& d3d,
     const KinectFrameSnapshot& snap,
     const AppSettings& settings,
     const FeedRenderDemand& demand)
 {
+    GpuUpdateResult result{};
+
     uint32_t outW = 1920, outH = 1080;
     settings.GetOutputDimensions(outW, outH);
-    if (!EnsureOutputResources(d3d, outW, outH))
-        return false;
+    const bool dimsChanged = (outW != m_outWidth || outH != m_outHeight);
+    if (!EnsureOutputDimensions(d3d, outW, outH))
+        return result;
 
+    ID3D11Device* dev = d3d.GetDevice();
     ID3D11DeviceContext* ctx = d3d.GetContext();
     constexpr uint32_t CW = KinectCapture::kColorWidth;
     constexpr uint32_t CH = KinectCapture::kColorHeight;
@@ -633,13 +705,16 @@ bool GpuPipeline::UpdateAndExecute(
         ctx->UpdateSubresource(m_depthMapTex.Get(), 0, nullptr, snap.depthMapRG32.data(), CW * 8, 0);
     if (snap.hasNewColorMap && snap.colorMapRG32.size() == static_cast<size_t>(DW) * DH * 2)
         ctx->UpdateSubresource(m_colorMapTex.Get(), 0, nullptr, snap.colorMapRG32.data(), DW * 8, 0);
+
+    bool visMaskUploaded = false;
     if (m_visMaskDirty && m_visMaskCpu.size() == static_cast<size_t>(DW) * DH * 2)
     {
         ctx->UpdateSubresource(m_visMaskTex.Get(), 0, nullptr, m_visMaskCpu.data(), DW * 2, 0);
         m_visMaskDirty = false;
+        visMaskUploaded = true;
     }
 
-    // 2. Depth Cleanup Compute Pipeline (512x424)
+    // 2. Depth & BodyIndex Cleanup Compute Pipeline (512x424, dirty-gated to ~30 Hz / settings change)
     {
         DepthCleanupCBData dcb{};
         dcb.dims[0] = DW;
@@ -652,80 +727,109 @@ bool GpuPipeline::UpdateAndExecute(
         dcb.bilateralSigmaRangeMm = settings.bilateralSigmaRangeMm;
         dcb.bilateralStrength = settings.bilateralStrength;
         dcb.cleanupEnabled = settings.depthCleanupEnabled ? 1u : 0u;
-        ctx->UpdateSubresource(m_cbDepthCleanup.Get(), 0, nullptr, &dcb, 0, 0);
+        dcb.bodyHoldFrames = static_cast<float>(settings.bodyIndexHoldFrames);
+        dcb.pad = 0.0f;
 
-        ID3D11Buffer* cb0 = m_cbDepthCleanup.Get();
-        ctx->CSSetConstantBuffers(0, 1, &cb0);
+        bool depthCbChanged = !m_hasLastDepthKey ||
+            m_lastDepthKey.size() != sizeof(dcb) ||
+            std::memcmp(m_lastDepthKey.data(), &dcb, sizeof(dcb)) != 0;
 
-        const UINT gx = (DW + 15) / 16;
-        const UINT gy = (DH + 15) / 16;
+        const bool runDepthTemporal = snap.hasNewDepth || !m_depthInitialized;
+        const bool runDepthSpatial  = runDepthTemporal || depthCbChanged;
+        const bool runBodyHold      = snap.hasNewBodyIndex || !m_bodyInitialized || depthCbChanged;
 
-        if (snap.hasNewDepth || !m_depthInitialized)
+        if (runDepthTemporal || runDepthSpatial || runBodyHold)
         {
-            const int prevIdx = 1 - m_temporalWriteIdx;
-            ID3D11ShaderResourceView* srvs[2] = { m_rawDepthSRV.Get(), m_temporalSRV[prevIdx].Get() };
-            ID3D11UnorderedAccessView* uav = m_temporalUAV[m_temporalWriteIdx].Get();
+            ctx->UpdateSubresource(m_cbDepthCleanup.Get(), 0, nullptr, &dcb, 0, 0);
+            m_lastDepthKey.resize(sizeof(dcb));
+            std::memcpy(m_lastDepthKey.data(), &dcb, sizeof(dcb));
+            m_hasLastDepthKey = true;
 
-            ctx->CSSetShader(m_csTemporal.Get(), nullptr, 0);
-            ctx->CSSetShaderResources(0, 2, srvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-            ctx->Dispatch(gx, gy, 1);
+            ID3D11Buffer* cb0 = m_cbDepthCleanup.Get();
+            ctx->CSSetConstantBuffers(0, 1, &cb0);
 
-            ID3D11UnorderedAccessView* nullUav = nullptr;
-            ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-            ctx->CSSetShaderResources(0, 2, nullSrvs);
+            const UINT gx = (DW + 15) / 16;
+            const UINT gy = (DH + 15) / 16;
 
-            m_temporalWriteIdx = prevIdx;
-            m_depthInitialized = true;
+            if (runDepthTemporal)
+            {
+                const int prevIdx = 1 - m_temporalWriteIdx;
+                ID3D11ShaderResourceView* srvs[2] = { m_rawDepthSRV.Get(), m_temporalSRV[prevIdx].Get() };
+                ID3D11UnorderedAccessView* uav = m_temporalUAV[m_temporalWriteIdx].Get();
+
+                ctx->CSSetShader(m_csTemporal.Get(), nullptr, 0);
+                ctx->CSSetShaderResources(0, 2, srvs);
+                ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                ctx->Dispatch(gx, gy, 1);
+
+                ID3D11UnorderedAccessView* nullUav = nullptr;
+                ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+                ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                ctx->CSSetShaderResources(0, 2, nullSrvs);
+
+                m_temporalWriteIdx = prevIdx;
+                m_depthInitialized = true;
+            }
+
+            if (runDepthSpatial)
+            {
+                const int latestTemporalIdx = 1 - m_temporalWriteIdx;
+                {
+                    ID3D11ShaderResourceView* srv = m_temporalSRV[latestTemporalIdx].Get();
+                    ID3D11UnorderedAccessView* uav = m_holeClosedUAV.Get();
+                    ctx->CSSetShader(m_csHoleClose.Get(), nullptr, 0);
+                    ctx->CSSetShaderResources(0, 1, &srv);
+                    ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                    ctx->Dispatch(gx, gy, 1);
+
+                    ID3D11UnorderedAccessView* nullUav = nullptr;
+                    ID3D11ShaderResourceView* nullSrv = nullptr;
+                    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                    ctx->CSSetShaderResources(0, 1, &nullSrv);
+                }
+                {
+                    ID3D11ShaderResourceView* srv = m_holeClosedSRV.Get();
+                    ID3D11UnorderedAccessView* uav = m_cleanDepthUAV.Get();
+                    ctx->CSSetShader(m_csBilateral.Get(), nullptr, 0);
+                    ctx->CSSetShaderResources(0, 1, &srv);
+                    ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                    ctx->Dispatch(gx, gy, 1);
+
+                    ID3D11UnorderedAccessView* nullUav = nullptr;
+                    ID3D11ShaderResourceView* nullSrv = nullptr;
+                    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                    ctx->CSSetShaderResources(0, 1, &nullSrv);
+                }
+                result.updatedCleanDepth = true;
+            }
+
+            if (runBodyHold)
+            {
+                const int prevBodyIdx = 1 - m_bodyTemporalWriteIdx;
+                ID3D11ShaderResourceView* srvs[2] = { m_bodyIndexSRV.Get(), m_bodyTemporalSRV[prevBodyIdx].Get() };
+                ID3D11UnorderedAccessView* uav = m_bodyTemporalUAV[m_bodyTemporalWriteIdx].Get();
+
+                ctx->CSSetShader(m_csBodyIndexHold.Get(), nullptr, 0);
+                ctx->CSSetShaderResources(0, 2, srvs);
+                ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                ctx->Dispatch(gx, gy, 1);
+
+                ID3D11UnorderedAccessView* nullUav = nullptr;
+                ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+                ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+                ctx->CSSetShaderResources(0, 2, nullSrvs);
+
+                m_bodyTemporalWriteIdx = prevBodyIdx;
+                m_bodyInitialized = true;
+                result.updatedBodyIndex = true;
+            }
+
+            ctx->CSSetShader(nullptr, nullptr, 0);
         }
-
-        const int latestTemporalIdx = 1 - m_temporalWriteIdx;
-
-        {
-            ID3D11ShaderResourceView* srv = m_temporalSRV[latestTemporalIdx].Get();
-            ID3D11UnorderedAccessView* uav = m_holeClosedUAV.Get();
-            ctx->CSSetShader(m_csHoleClose.Get(), nullptr, 0);
-            ctx->CSSetShaderResources(0, 1, &srv);
-            ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-            ctx->Dispatch(gx, gy, 1);
-
-            ID3D11UnorderedAccessView* nullUav = nullptr;
-            ID3D11ShaderResourceView* nullSrv = nullptr;
-            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-            ctx->CSSetShaderResources(0, 1, &nullSrv);
-        }
-
-        {
-            ID3D11ShaderResourceView* srv = m_holeClosedSRV.Get();
-            ID3D11UnorderedAccessView* uav = m_cleanDepthUAV.Get();
-            ctx->CSSetShader(m_csBilateral.Get(), nullptr, 0);
-            ctx->CSSetShaderResources(0, 1, &srv);
-            ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-            ctx->Dispatch(gx, gy, 1);
-
-            ID3D11UnorderedAccessView* nullUav = nullptr;
-            ID3D11ShaderResourceView* nullSrv = nullptr;
-            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-            ctx->CSSetShaderResources(0, 1, &nullSrv);
-        }
-        ctx->CSSetShader(nullptr, nullptr, 0);
     }
 
-    // 3. Common graphics state
-    ctx->IASetInputLayout(nullptr);
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
-    ctx->RSSetState(m_rasterNoCull.Get());
-    const float blendFactor[4] = { 0, 0, 0, 0 };
-    ctx->OMSetBlendState(m_blendOpaque.Get(), blendFactor, 0xFFFFFFFF);
-    ctx->OMSetDepthStencilState(m_depthDisabled.Get(), 0);
-
-    ID3D11SamplerState* samplers[2] = { m_linearClamp.Get(), m_pointClamp.Get() };
-    ctx->PSSetSamplers(0, 2, samplers);
-
+    // Build GreenscreenCBData
     const bool useDepthMap = settings.UsesDepthMapping();
-
     GreenscreenCBData gcb{};
     gcb.invOutputSize[0] = 1.0f / static_cast<float>(m_outWidth);
     gcb.invOutputSize[1] = 1.0f / static_cast<float>(m_outHeight);
@@ -750,12 +854,8 @@ bool GpuPipeline::UpdateAndExecute(
     gcb.gain = settings.gain;
     gcb.irPreviewGain = settings.irPreviewGain;
     gcb.depthFeedStyle = static_cast<int>(settings.depthFeedStyle);
-    gcb.sensorsPackMode = static_cast<int>(settings.sensorsPackMode);
-    gcb.hybridIrBlend = settings.hybridIrBlend;
-    gcb.hybridChromaBoost = settings.hybridChromaBoost;
-    gcb.hybridApplyMask = settings.hybridApplyMask ? 1 : 0;
+    gcb.visMaskEnabled = settings.visMaskEnabled ? 1 : 0;
 
-    // Unified Crop / Fit / Stretch UV scale & crop offset when using Custom output resolution
     gcb.customUvScale[0] = 1.0f;
     gcb.customUvScale[1] = 1.0f;
     gcb.customUvOffset[0] = 0.0f;
@@ -786,8 +886,8 @@ bool GpuPipeline::UpdateAndExecute(
         }
     }
 
-    gcb.visMaskEnabled = settings.visMaskEnabled ? 1 : 0;
     gcb.bgEffect = static_cast<int>(settings.bgEffect);
+    gcb.padBg = 0.0f;
     gcb.invBgSize[0] = 1.0f / static_cast<float>(std::max(1u, m_bgWidth));
     gcb.invBgSize[1] = 1.0f / static_cast<float>(std::max(1u, m_bgHeight));
     gcb.bgSolidColor[0] = settings.bgSolidColor[0];
@@ -795,161 +895,365 @@ bool GpuPipeline::UpdateAndExecute(
     gcb.bgSolidColor[2] = settings.bgSolidColor[2];
     gcb.pad4 = 0.0f;
 
+    GsPipelineStateKey gsKey{};
+    gsKey.cb = gcb;
+    gsKey.outW = m_outWidth;
+    gsKey.outH = m_outHeight;
+    gsKey.maskBlurPasses = std::clamp(settings.maskBlurPasses, 0, 8);
+    gsKey.rgbEdgeSnapEnabled = settings.rgbEdgeSnapEnabled ? 1 : 0;
+    gsKey.bgBlurPasses = std::clamp(settings.bgBlurPasses, 1, 8);
+
+    const bool gsChanged = !m_hasLastGsKey ||
+        m_lastGsKey.size() != sizeof(gsKey) ||
+        std::memcmp(m_lastGsKey.data(), &gsKey, sizeof(gsKey)) != 0;
+
+    const bool sensorChangedFor2d = snap.hasNewColor || result.updatedCleanDepth || result.updatedBodyIndex ||
+        snap.hasNewIr || snap.hasNewDepthMap || snap.hasNewColorMap || visMaskUploaded;
+
+    if (gsChanged || sensorChangedFor2d || dimsChanged)
+    {
+        m_maskValid = false;
+        m_bgValid = false;
+        m_validOutputRgba = false;
+        m_validIrRgba = false;
+        m_validDepthRgba = false;
+        m_validMaskMatte = false;
+        if (visMaskUploaded || snap.hasNewDepthMap || gsChanged || dimsChanged)
+            m_validVisOverlayProc = false;
+    }
+
+    const bool irGainChanged = (std::fabs(settings.irPreviewGain - m_lastIrPreviewGain) > 1e-4f);
+    const bool depthRawParamsChanged = (static_cast<int>(settings.depthFeedStyle) != m_lastDepthStyle) ||
+        (std::fabs(settings.minDepthMm - m_lastDepthMinMm) > 1e-3f) ||
+        (std::fabs(settings.maxDepthMm - m_lastDepthMaxMm) > 1e-3f);
+
+    if (snap.hasNewIr || irGainChanged)
+        m_validIrRaw = false;
+    if (result.updatedCleanDepth || depthRawParamsChanged)
+    {
+        m_validDepthRaw8 = false;
+        m_validDepthRaw16 = false;
+    }
+    if (visMaskUploaded)
+        m_validVisOverlayNative = false;
+
+    const bool need2dProcessed = demand.outputRgba || demand.irRgba || demand.depthRgba || demand.maskMatte;
+    const bool needAny2dPass =
+        (need2dProcessed && (!m_maskValid ||
+            (demand.outputRgba && !m_validOutputRgba) ||
+            (demand.irRgba && !m_validIrRgba) ||
+            (demand.depthRgba && !m_validDepthRgba) ||
+            (demand.maskMatte && !m_validMaskMatte))) ||
+        (demand.visOverlayProc && !m_validVisOverlayProc);
+
+    const bool needIrRawPass = demand.irRaw && !m_validIrRaw;
+    const bool needDepthRaw16Pass = demand.depthRaw && (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit) && !m_validDepthRaw16;
+    const bool needDepthRaw8Pass = (demand.depthRawPreview || (demand.depthRaw && settings.depthFeedStyle != DepthFeedStyle::Raw16Bit)) && !m_validDepthRaw8;
+    const bool needVisNativePass = demand.visOverlayNative && !m_validVisOverlayNative;
+
+    if (!needAny2dPass && !needIrRawPass && !needDepthRaw16Pass && !needDepthRaw8Pass && !needVisNativePass)
+    {
+        result.ok = true;
+        return result;
+    }
+
+    // 3. Common graphics state (bound only when at least one pixel pass is actually running)
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
+    ctx->RSSetState(m_rasterNoCull.Get());
+    const float blendFactor[4] = { 0, 0, 0, 0 };
+    ctx->OMSetBlendState(m_blendOpaque.Get(), blendFactor, 0xFFFFFFFF);
+    ctx->OMSetDepthStencilState(m_depthDisabled.Get(), 0);
+
+    ID3D11SamplerState* samplers[2] = { m_linearClamp.Get(), m_pointClamp.Get() };
+    ctx->PSSetSamplers(0, 2, samplers);
+
     ID3D11Buffer* gcbBuf = m_cbGreenscreen.Get();
     ctx->PSSetConstantBuffers(0, 1, &gcbBuf);
     auto uploadGcb = [&]() {
         ctx->UpdateSubresource(m_cbGreenscreen.Get(), 0, nullptr, &gcb, 0, 0);
     };
 
-    // Pass A: Build unified mask at output resolution -> m_maskPing
+    ID3D11ShaderResourceView* activeBodySRV = GetBodyIndexSRV();
+
+    // 4. Processed 2D Pipeline (Passes A-E) — skipped 100% when no 2D processed feed is demanded!
+    if (need2dProcessed)
     {
-        uploadGcb();
-        ID3D11ShaderResourceView* srvs[8] = {
-            m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irSRV.Get(),
-            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(),
-            nullptr, m_visMaskSRV.Get()
-        };
-        RunFullscreenPass(ctx, m_psBuildMask.Get(), m_maskPingRTV.Get(), m_outWidth, m_outHeight, srvs, 8);
-    }
-
-    ID3D11ShaderResourceView* currMaskSRV = m_maskPingSRV.Get();
-    ID3D11RenderTargetView*   currMaskRTV = m_maskPingRTV.Get();
-    ID3D11ShaderResourceView* otherMaskSRV = m_maskPongSRV.Get();
-    ID3D11RenderTargetView*   otherMaskRTV = m_maskPongRTV.Get();
-    auto swapMasks = [&]() {
-        std::swap(currMaskSRV, otherMaskSRV);
-        std::swap(currMaskRTV, otherMaskRTV);
-    };
-
-    // Pass B: Separable Mask Choke
-    if (settings.maskChoke != 0)
-    {
-        gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
-        uploadGcb();
-        ID3D11ShaderResourceView* srvsH[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
-        RunFullscreenPass(ctx, m_psMaskChoke.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsH, 7);
-        swapMasks();
-
-        gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
-        uploadGcb();
-        ID3D11ShaderResourceView* srvsV[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
-        RunFullscreenPass(ctx, m_psMaskChoke.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsV, 7);
-        swapMasks();
-    }
-
-    // Pass C: Separable Gaussian Blur (0..8 passes)
-    const int blurPasses = std::clamp(settings.maskBlurPasses, 0, 8);
-    for (int p = 0; p < blurPasses; ++p)
-    {
-        gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
-        uploadGcb();
-        ID3D11ShaderResourceView* srvsH[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
-        RunFullscreenPass(ctx, m_psGaussianBlur.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsH, 7);
-        swapMasks();
-
-        gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
-        uploadGcb();
-        ID3D11ShaderResourceView* srvsV[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
-        RunFullscreenPass(ctx, m_psGaussianBlur.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsV, 7);
-        swapMasks();
-    }
-
-    // Pass D: Optional RGB-Guided Edge Snap (available in 1080p / 720p / Custom)
-    if (settings.rgbEdgeSnapEnabled && useDepthMap)
-    {
-        uploadGcb();
-        ID3D11ShaderResourceView* srvs[7] = {
-            m_colorSRV.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV
-        };
-        RunFullscreenPass(ctx, m_psRgbEdgeSnap.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvs, 7);
-        swapMasks();
-    }
-
-    // Optional Pass D2: Blurred Background pyramid (half-res separable Gaussian)
-    ID3D11ShaderResourceView* currBgSRV = nullptr;
-    if (settings.bgEffect == BackgroundEffect::BlurBackground)
-    {
-        uploadGcb();
-        ID3D11ShaderResourceView* dsSrvs[9] = {
-            m_colorSRV.Get(), nullptr, nullptr, nullptr,
-            m_depthMapSRV.Get(), m_colorMapSRV.Get(), nullptr, nullptr, nullptr
-        };
-        RunFullscreenPass(ctx, m_psBgDownsample.Get(), m_bgPingRTV.Get(), m_bgWidth, m_bgHeight, dsSrvs, 9);
-
-        currBgSRV = m_bgPingSRV.Get();
-        ID3D11RenderTargetView* currBgRTV = m_bgPingRTV.Get();
-        ID3D11ShaderResourceView* otherBgSRV = m_bgPongSRV.Get();
-        ID3D11RenderTargetView* otherBgRTV = m_bgPongRTV.Get();
-        auto swapBg = [&]() {
-            std::swap(currBgSRV, otherBgSRV);
-            std::swap(currBgRTV, otherBgRTV);
-        };
-
-        const int bgPasses = std::clamp(settings.bgBlurPasses, 1, 8);
-        for (int p = 0; p < bgPasses; ++p)
+        bool createdMaskA = false, createdMaskB = false;
+        if (!EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_R16_FLOAT, m_maskPingTex, m_maskPingSRV, m_maskPingRTV, createdMaskA) ||
+            !EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_R16_FLOAT, m_maskPongTex, m_maskPongSRV, m_maskPongRTV, createdMaskB))
         {
-            gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
-            uploadGcb();
-            ID3D11ShaderResourceView* bSrvsH[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
-            RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsH, 9);
-            swapBg();
+            d3d.RecordError("Failed to allocate mask ping-pong textures");
+            return result;
+        }
+        if (createdMaskA || createdMaskB)
+            m_maskValid = false;
 
-            gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
+        // Passes A-D: Build & refine mask only when dirty
+        if (!m_maskValid)
+        {
             uploadGcb();
-            ID3D11ShaderResourceView* bSrvsV[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
-            RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsV, 9);
-            swapBg();
+            ID3D11ShaderResourceView* srvs[8] = {
+                m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irUnormSRV.Get(),
+                activeBodySRV, m_depthMapSRV.Get(), m_colorMapSRV.Get(),
+                nullptr, m_visMaskSRV.Get()
+            };
+            RunFullscreenPass(ctx, m_psBuildMask.Get(), m_maskPingRTV.Get(), m_outWidth, m_outHeight, srvs, 8);
+
+            ID3D11ShaderResourceView* currMaskSRV = m_maskPingSRV.Get();
+            ID3D11RenderTargetView*   currMaskRTV = m_maskPingRTV.Get();
+            ID3D11ShaderResourceView* otherMaskSRV = m_maskPongSRV.Get();
+            ID3D11RenderTargetView*   otherMaskRTV = m_maskPongRTV.Get();
+            auto swapMasks = [&]() {
+                std::swap(currMaskSRV, otherMaskSRV);
+                std::swap(currMaskRTV, otherMaskRTV);
+            };
+
+            if (settings.maskChoke != 0)
+            {
+                gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
+                uploadGcb();
+                ID3D11ShaderResourceView* srvsH[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
+                RunFullscreenPass(ctx, m_psMaskChoke.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsH, 7);
+                swapMasks();
+
+                gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
+                uploadGcb();
+                ID3D11ShaderResourceView* srvsV[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
+                RunFullscreenPass(ctx, m_psMaskChoke.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsV, 7);
+                swapMasks();
+            }
+
+            const int blurPasses = std::clamp(settings.maskBlurPasses, 0, 8);
+            for (int p = 0; p < blurPasses; ++p)
+            {
+                gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
+                uploadGcb();
+                ID3D11ShaderResourceView* srvsH[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
+                RunFullscreenPass(ctx, m_psGaussianBlur.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsH, 7);
+                swapMasks();
+
+                gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
+                uploadGcb();
+                ID3D11ShaderResourceView* srvsV[7] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV };
+                RunFullscreenPass(ctx, m_psGaussianBlur.Get(), otherMaskRTV, m_outWidth, m_outHeight, srvsV, 7);
+                swapMasks();
+            }
+
+            if (settings.rgbEdgeSnapEnabled && useDepthMap)
+            {
+                uploadGcb();
+                ID3D11ShaderResourceView* snapSrvs[7] = {
+                    m_colorSRV.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, currMaskSRV
+                };
+                RunFullscreenPass(ctx, m_psRgbEdgeSnap.Get(), otherMaskRTV, m_outWidth, m_outHeight, snapSrvs, 7);
+                swapMasks();
+            }
+
+            m_currMaskSRV = currMaskSRV;
+            m_maskValid = true;
+
+            m_lastGsKey.resize(sizeof(gsKey));
+            std::memcpy(m_lastGsKey.data(), &gsKey, sizeof(gsKey));
+            m_hasLastGsKey = true;
+        }
+
+        // Optional Pass D2: Half-res Blurred Background (lazy-allocated ONLY when BlurBackground + outputRgba)
+        if (demand.outputRgba && settings.bgEffect == BackgroundEffect::BlurBackground)
+        {
+            bool createdBgA = false, createdBgB = false;
+            if (!EnsureLazyRT(dev, m_bgWidth, m_bgHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_bgPingTex, m_bgPingSRV, m_bgPingRTV, createdBgA) ||
+                !EnsureLazyRT(dev, m_bgWidth, m_bgHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_bgPongTex, m_bgPongSRV, m_bgPongRTV, createdBgB))
+            {
+                d3d.RecordError("Failed to allocate background blur textures");
+                return result;
+            }
+            if (createdBgA || createdBgB)
+                m_bgValid = false;
+
+            if (!m_bgValid)
+            {
+                uploadGcb();
+                ID3D11ShaderResourceView* dsSrvs[9] = {
+                    m_colorSRV.Get(), nullptr, nullptr, nullptr,
+                    m_depthMapSRV.Get(), m_colorMapSRV.Get(), nullptr, nullptr, nullptr
+                };
+                RunFullscreenPass(ctx, m_psBgDownsample.Get(), m_bgPingRTV.Get(), m_bgWidth, m_bgHeight, dsSrvs, 9);
+
+                ID3D11ShaderResourceView* currBgSRV = m_bgPingSRV.Get();
+                ID3D11RenderTargetView*   currBgRTV = m_bgPingRTV.Get();
+                ID3D11ShaderResourceView* otherBgSRV = m_bgPongSRV.Get();
+                ID3D11RenderTargetView*   otherBgRTV = m_bgPongRTV.Get();
+                auto swapBg = [&]() {
+                    std::swap(currBgSRV, otherBgSRV);
+                    std::swap(currBgRTV, otherBgRTV);
+                };
+
+                const int bgPasses = std::clamp(settings.bgBlurPasses, 1, 8);
+                for (int p = 0; p < bgPasses; ++p)
+                {
+                    gcb.filterDir[0] = 1.0f; gcb.filterDir[1] = 0.0f;
+                    uploadGcb();
+                    ID3D11ShaderResourceView* bSrvsH[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
+                    RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsH, 9);
+                    swapBg();
+
+                    gcb.filterDir[0] = 0.0f; gcb.filterDir[1] = 1.0f;
+                    uploadGcb();
+                    ID3D11ShaderResourceView* bSrvsV[9] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, currBgSRV };
+                    RunFullscreenPass(ctx, m_psBgBlur.Get(), otherBgRTV, m_bgWidth, m_bgHeight, bSrvsV, 9);
+                    swapBg();
+                }
+
+                m_currBgSRV = currBgSRV;
+                m_bgValid = true;
+            }
+        }
+        else if (settings.bgEffect != BackgroundEffect::BlurBackground && m_bgPingTex)
+        {
+            // Release half-res blur pyramid when switched away from BlurBackground
+            m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
+            m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
+            m_currBgSRV = nullptr;
+            m_bgValid = false;
+        }
+
+        // Pass E: Lazy-allocate and render only demanded & dirty processed feeds
+        const bool runOut   = demand.outputRgba && !m_validOutputRgba;
+        const bool runIr    = demand.irRgba && !m_validIrRgba;
+        const bool runDepth = demand.depthRgba && !m_validDepthRgba;
+        const bool runMask  = demand.maskMatte && !m_validMaskMatte;
+
+        if (runOut || runIr || runDepth || runMask)
+        {
+            uploadGcb();
+            ID3D11ShaderResourceView* srvs[9] = {
+                m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irUnormSRV.Get(),
+                activeBodySRV, m_depthMapSRV.Get(), m_colorMapSRV.Get(),
+                m_currMaskSRV, m_visMaskSRV.Get(), m_currBgSRV
+            };
+
+            bool created = false;
+            if (runOut)
+            {
+                if (!EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_outputRgbaTex, m_outputRgbaSRV, m_outputRgbaRTV, created))
+                    return result;
+                RunFullscreenPass(ctx, m_psComposite.Get(), m_outputRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
+                m_validOutputRgba = true;
+                result.updatedOutputRgba = true;
+            }
+
+            if (runIr)
+            {
+                if (!EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_irRgbaTex, m_irRgbaSRV, m_irRgbaRTV, created))
+                    return result;
+                RunFullscreenPass(ctx, m_psIrRgba.Get(), m_irRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
+                m_validIrRgba = true;
+                result.updatedIrRgba = true;
+            }
+
+            if (runDepth)
+            {
+                if (!EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_depthRgbaTex, m_depthRgbaSRV, m_depthRgbaRTV, created))
+                    return result;
+                RunFullscreenPass(ctx, m_psDepthRgba.Get(), m_depthRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
+                m_validDepthRgba = true;
+                result.updatedDepthRgba = true;
+            }
+
+            if (runMask)
+            {
+                if (!EnsureLazyRT(dev, m_outWidth, m_outHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_maskMatteTex, m_maskMatteSRV, m_maskMatteRTV, created))
+                    return result;
+                RunFullscreenPass(ctx, m_psMaskMatte.Get(), m_maskMatteRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
+                m_validMaskMatte = true;
+                result.updatedMaskMatte = true;
+            }
         }
     }
 
-    // Pass E: All 6 processed feeds at unified (m_outWidth x m_outHeight) sharing currMaskSRV
+    // Preview-only painted Visibility Mask overlay (processed space, half-res lazy RT)
+    if (demand.visOverlayProc && !m_validVisOverlayProc)
     {
-        uploadGcb();
-        ID3D11ShaderResourceView* srvs[9] = {
-            m_colorSRV.Get(), m_cleanDepthSRV.Get(), m_irSRV.Get(),
-            m_bodyIndexSRV.Get(), m_depthMapSRV.Get(), m_colorMapSRV.Get(),
-            currMaskSRV, m_visMaskSRV.Get(), currBgSRV
-        };
-
-        RunFullscreenPass(ctx, m_psComposite.Get(), m_outputRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-
-        if (demand.irRgba)
-            RunFullscreenPass(ctx, m_psIrRgba.Get(), m_irRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-
-        if (demand.depthRgba)
-            RunFullscreenPass(ctx, m_psDepthRgba.Get(), m_depthRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-
-        if (demand.maskMatte)
-            RunFullscreenPass(ctx, m_psMaskMatte.Get(), m_maskMatteRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-
-        if (demand.sensors)
-            RunFullscreenPass(ctx, m_psPackedSensors.Get(), m_sensorsRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-
-        if (demand.hybrid)
-            RunFullscreenPass(ctx, m_psHybridIrRgb.Get(), m_hybridRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
-    }
-
-    // Pass F: Raw native 512x424 specialty & preview outputs (never warped)
-    {
-        ID3D11ShaderResourceView* rawSrvs[7] = {
-            nullptr, m_cleanDepthSRV.Get(), m_irSRV.Get(),
-            nullptr, nullptr, nullptr, nullptr
-        };
-
-        if (demand.depthVis)
-            RunFullscreenPass(ctx, m_psPreviewDepth.Get(), m_depthVisRTV.Get(), DW, DH, rawSrvs, 7);
-
-        if (demand.irRaw)
-            RunFullscreenPass(ctx, m_psIrRaw.Get(), m_irRawRTV.Get(), DW, DH, rawSrvs, 7);
-
-        if (demand.depthRaw)
+        bool created = false;
+        if (EnsureLazyRT(dev, m_bgWidth, m_bgHeight, DXGI_FORMAT_B8G8R8A8_UNORM, m_visOverlayProcTex, m_visOverlayProcSRV, m_visOverlayProcRTV, created))
         {
-            ID3D11RenderTargetView* depthRawRTV = (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit)
-                ? m_depthRaw16RTV.Get()
-                : m_depthRaw8RTV.Get();
-            RunFullscreenPass(ctx, m_psDepthRaw.Get(), depthRawRTV, DW, DH, rawSrvs, 7);
+            uploadGcb();
+            ID3D11ShaderResourceView* ovSrvs[8] = {
+                nullptr, nullptr, nullptr, nullptr,
+                m_depthMapSRV.Get(), nullptr, nullptr, m_visMaskSRV.Get()
+            };
+            RunFullscreenPass(ctx, m_psVisOverlayProc.Get(), m_visOverlayProcRTV.Get(), m_bgWidth, m_bgHeight, ovSrvs, 8);
+            m_validVisOverlayProc = true;
         }
     }
 
-    return true;
+    // 5. Pass F: Raw native 512x424 specialty & preview outputs (lazy-allocated & dirty-gated)
+    if (needIrRawPass || needDepthRaw8Pass || needDepthRaw16Pass || needVisNativePass)
+    {
+        uploadGcb();
+        ID3D11ShaderResourceView* rawSrvs[8] = {
+            nullptr, m_cleanDepthSRV.Get(), m_irUnormSRV.Get(),
+            nullptr, nullptr, nullptr, nullptr, m_visMaskSRV.Get()
+        };
+
+        bool created = false;
+        if (needIrRawPass)
+        {
+            if (EnsureLazyRT(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, m_irRawTex, m_irRawSRV, m_irRawRTV, created))
+            {
+                RunFullscreenPass(ctx, m_psIrRaw.Get(), m_irRawRTV.Get(), DW, DH, rawSrvs, 8);
+                m_validIrRaw = true;
+                m_lastIrPreviewGain = settings.irPreviewGain;
+                result.updatedIrRaw = true;
+            }
+        }
+
+        if (needDepthRaw16Pass)
+        {
+            if (EnsureLazyRT(dev, DW, DH, DXGI_FORMAT_R16G16B16A16_UNORM, m_depthRaw16Tex, m_depthRaw16SRV, m_depthRaw16RTV, created))
+            {
+                RunFullscreenPass(ctx, m_psDepthRaw.Get(), m_depthRaw16RTV.Get(), DW, DH, rawSrvs, 8);
+                m_validDepthRaw16 = true;
+                result.updatedDepthRaw = true;
+            }
+        }
+
+        if (needDepthRaw8Pass)
+        {
+            if (EnsureLazyRT(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, m_depthRaw8Tex, m_depthRaw8SRV, m_depthRaw8RTV, created))
+            {
+                // When Raw16Bit is chosen, render a clean normalized 8-bit preview into m_depthRaw8Tex for UI/NDI
+                if (settings.depthFeedStyle == DepthFeedStyle::Raw16Bit)
+                {
+                    gcb.depthFeedStyle = 0;
+                    uploadGcb();
+                }
+                RunFullscreenPass(ctx, m_psDepthRaw.Get(), m_depthRaw8RTV.Get(), DW, DH, rawSrvs, 8);
+                m_validDepthRaw8 = true;
+                if (settings.depthFeedStyle != DepthFeedStyle::Raw16Bit)
+                    result.updatedDepthRaw = true;
+            }
+        }
+
+        if (needDepthRaw8Pass || needDepthRaw16Pass)
+        {
+            m_lastDepthStyle = static_cast<int>(settings.depthFeedStyle);
+            m_lastDepthMinMm = settings.minDepthMm;
+            m_lastDepthMaxMm = settings.maxDepthMm;
+        }
+
+        if (needVisNativePass)
+        {
+            if (EnsureLazyRT(dev, DW, DH, DXGI_FORMAT_B8G8R8A8_UNORM, m_visOverlayNativeTex, m_visOverlayNativeSRV, m_visOverlayNativeRTV, created))
+            {
+                RunFullscreenPass(ctx, m_psVisOverlayNative.Get(), m_visOverlayNativeRTV.Get(), DW, DH, rawSrvs, 8);
+                m_validVisOverlayNative = true;
+            }
+        }
+    }
+
+    result.ok = true;
+    return result;
 }

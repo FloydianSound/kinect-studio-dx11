@@ -25,7 +25,10 @@ public:
         const GpuPipeline& gpu,
         const KinectFrameSnapshot& snap,
         const HdFaceSnapshot& hdFace,
-        const AppSettings& settings);
+        const AppSettings& settings,
+        bool previewTabOpen,
+        bool sensorUpdated,
+        bool* outRendered = nullptr);
 
     void RequestRansacRelevel() { m_requestRansac = true; }
 
@@ -46,6 +49,7 @@ private:
     bool CompileShaders(D3D11Context& d3d, const std::filesystem::path& shaderDir);
     bool CreateResources(D3D11Context& d3d);
     bool EnsureRenderTargets(D3D11Context& d3d, uint32_t w, uint32_t h);
+    bool EnsurePreviewTarget(D3D11Context& d3d, uint32_t w, uint32_t h);
     void EstimateRansacFloor(const KinectFrameSnapshot& snap);
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vsPoint;
@@ -86,5 +90,7 @@ private:
     bool  m_hasRansacFloor = false;
     float m_ransacFloor[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
     bool  m_requestRansac = false;
+    bool  m_hasRenderedOnce = false;
+    std::vector<uint8_t> m_lastRenderKey;
     std::string m_floorSourceText = "Off";
 };

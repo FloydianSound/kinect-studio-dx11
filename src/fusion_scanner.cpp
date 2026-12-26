@@ -456,8 +456,43 @@ void FusionScanner::Update(
     UpdatePreviewImage(device, ctx);
 }
 
-bool FusionScanner::ExportPly(const std::filesystem::path& path)
+void FusionScanner::PollExport()
 {
+    m_snapshot.exportInProgress = m_exportInProgress.load(std::memory_order_acquire);
+    if (m_exportDone.exchange(false, std::memory_order_acq_rel))
+    {
+        if (m_exportThread.joinable())
+            m_exportThread.join();
+
+        std::lock_guard<std::mutex> lock(m_exportMutex);
+        m_snapshot.exportInProgress = false;
+        m_snapshot.statusText = m_exportStatus;
+        if (m_exportOk)
+        {
+            m_snapshot.lastExportPath = m_exportPath;
+            m_snapshot.lastExportVerts = m_exportVerts;
+            m_snapshot.lastExportTris = m_exportTris;
+        }
+    }
+}
+
+void FusionScanner::JoinExportThread()
+{
+    if (m_exportThread.joinable())
+        m_exportThread.join();
+    m_exportInProgress.store(false, std::memory_order_release);
+    m_exportDone.store(false, std::memory_order_release);
+    m_snapshot.exportInProgress = false;
+}
+
+bool FusionScanner::StartAsyncExport(const std::filesystem::path& path, bool isObj)
+{
+    PollExport();
+    if (m_exportInProgress.load(std::memory_order_acquire))
+    {
+        m_snapshot.statusText = "Export already in progress...";
+        return false;
+    }
     if (!m_recon)
     {
         m_snapshot.statusText = "Cannot export: scanner not active";
@@ -494,140 +529,173 @@ bool FusionScanner::ExportPly(const std::filesystem::path& path)
 
     const bool hasNormals = (normCount == vertCount && SUCCEEDED(mesh->GetNormals(&norms)) && norms != nullptr);
 
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
-    if (!out.is_open())
-    {
-        mesh->Release();
-        m_snapshot.statusText = "Export failed: could not open file";
-        return false;
-    }
-
-    out << "ply\n";
-    out << "format ascii 1.0\n";
-    out << "comment Exported by Kinect v2 Studio DX11 (Kinect20.Fusion.dll)\n";
-    out << "element vertex " << vertCount << "\n";
-    out << "property float x\n";
-    out << "property float y\n";
-    out << "property float z\n";
-    if (hasNormals)
-    {
-        out << "property float nx\n";
-        out << "property float ny\n";
-        out << "property float nz\n";
-    }
-    out << "element face " << triCount << "\n";
-    out << "property list uchar int vertex_indices\n";
-    out << "end_header\n";
-
-    // Flip Y and Z to convert Kinect right-handed Y-down/+Z-forward to standard Y-up right-handed coords.
+    // Copy mesh buffers into plain host vectors so COM mesh releases immediately and worker thread needs no COM/Fusion refs
+    std::vector<float> vertsCopy(static_cast<size_t>(vertCount) * 3);
     for (UINT i = 0; i < vertCount; ++i)
     {
-        out << verts[i].x << ' ' << -verts[i].y << ' ' << -verts[i].z;
-        if (hasNormals)
-            out << ' ' << norms[i].x << ' ' << -norms[i].y << ' ' << -norms[i].z;
-        out << '\n';
+        vertsCopy[static_cast<size_t>(i) * 3 + 0] =  verts[i].x;
+        vertsCopy[static_cast<size_t>(i) * 3 + 1] = -verts[i].y;
+        vertsCopy[static_cast<size_t>(i) * 3 + 2] = -verts[i].z;
     }
 
-    for (UINT t = 0; t < triCount; ++t)
+    std::vector<float> normsCopy;
+    if (hasNormals)
     {
-        const UINT base = t * 3u;
-        out << "3 " << indices[base] << ' ' << indices[base + 1] << ' ' << indices[base + 2] << '\n';
+        normsCopy.resize(static_cast<size_t>(vertCount) * 3);
+        for (UINT i = 0; i < vertCount; ++i)
+        {
+            normsCopy[static_cast<size_t>(i) * 3 + 0] =  norms[i].x;
+            normsCopy[static_cast<size_t>(i) * 3 + 1] = -norms[i].y;
+            normsCopy[static_cast<size_t>(i) * 3 + 2] = -norms[i].z;
+        }
     }
 
-    out.close();
+    std::vector<int> indicesCopy(indices, indices + static_cast<size_t>(triCount) * 3);
     mesh->Release();
 
-    m_snapshot.lastExportPath = path.string();
-    m_snapshot.lastExportVerts = vertCount;
-    m_snapshot.lastExportTris = triCount;
-    m_snapshot.statusText = "Exported PLY: " + path.filename().string();
+    if (m_exportThread.joinable())
+        m_exportThread.join();
+
+    m_exportInProgress.store(true, std::memory_order_release);
+    m_exportDone.store(false, std::memory_order_release);
+    m_snapshot.exportInProgress = true;
+    m_snapshot.statusText = isObj ? "Exporting OBJ in background..." : "Exporting PLY in background...";
+
+    m_exportThread = std::thread(
+        [this, path, isObj, vertCount, triCount, hasNormals,
+         v = std::move(vertsCopy), n = std::move(normsCopy), idx = std::move(indicesCopy)]()
+        {
+            bool ok = false;
+            std::string status;
+
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+
+            std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+            if (!out.is_open())
+            {
+                status = "Export failed: could not open file";
+            }
+            else
+            {
+                std::string chunk;
+                chunk.reserve(1 << 20); // 1 MB write batch buffer
+                auto flushChunk = [&]() {
+                    if (!chunk.empty())
+                    {
+                        out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                        chunk.clear();
+                    }
+                };
+                char line[160];
+
+                if (!isObj)
+                {
+                    chunk += "ply\nformat ascii 1.0\ncomment Exported by Kinect v2 Studio DX11 (Kinect20.Fusion.dll)\n";
+                    int len = std::snprintf(line, sizeof(line),
+                        "element vertex %u\nproperty float x\nproperty float y\nproperty float z\n", vertCount);
+                    chunk.append(line, len);
+                    if (hasNormals)
+                        chunk += "property float nx\nproperty float ny\nproperty float nz\n";
+                    len = std::snprintf(line, sizeof(line),
+                        "element face %u\nproperty list uchar int vertex_indices\nend_header\n", triCount);
+                    chunk.append(line, len);
+
+                    for (UINT i = 0; i < vertCount; ++i)
+                    {
+                        const size_t b = static_cast<size_t>(i) * 3;
+                        if (hasNormals)
+                            len = std::snprintf(line, sizeof(line), "%.6g %.6g %.6g %.6g %.6g %.6g\n",
+                                v[b], v[b + 1], v[b + 2], n[b], n[b + 1], n[b + 2]);
+                        else
+                            len = std::snprintf(line, sizeof(line), "%.6g %.6g %.6g\n",
+                                v[b], v[b + 1], v[b + 2]);
+                        chunk.append(line, len);
+                        if (chunk.size() >= (512u << 10)) flushChunk();
+                    }
+                    for (UINT t = 0; t < triCount; ++t)
+                    {
+                        const size_t b = static_cast<size_t>(t) * 3;
+                        len = std::snprintf(line, sizeof(line), "3 %d %d %d\n", idx[b], idx[b + 1], idx[b + 2]);
+                        chunk.append(line, len);
+                        if (chunk.size() >= (512u << 10)) flushChunk();
+                    }
+                }
+                else
+                {
+                    int len = std::snprintf(line, sizeof(line),
+                        "# Exported by Kinect v2 Studio DX11 (Kinect20.Fusion.dll)\n# Vertices: %u, Triangles: %u\n",
+                        vertCount, triCount);
+                    chunk.append(line, len);
+
+                    for (UINT i = 0; i < vertCount; ++i)
+                    {
+                        const size_t b = static_cast<size_t>(i) * 3;
+                        len = std::snprintf(line, sizeof(line), "v %.6g %.6g %.6g\n", v[b], v[b + 1], v[b + 2]);
+                        chunk.append(line, len);
+                        if (chunk.size() >= (512u << 10)) flushChunk();
+                    }
+                    if (hasNormals)
+                    {
+                        for (UINT i = 0; i < vertCount; ++i)
+                        {
+                            const size_t b = static_cast<size_t>(i) * 3;
+                            len = std::snprintf(line, sizeof(line), "vn %.6g %.6g %.6g\n", n[b], n[b + 1], n[b + 2]);
+                            chunk.append(line, len);
+                            if (chunk.size() >= (512u << 10)) flushChunk();
+                        }
+                    }
+                    for (UINT t = 0; t < triCount; ++t)
+                    {
+                        const size_t b = static_cast<size_t>(t) * 3;
+                        const int a = idx[b] + 1;
+                        const int bIdx = idx[b + 1] + 1;
+                        const int c = idx[b + 2] + 1;
+                        if (hasNormals)
+                            len = std::snprintf(line, sizeof(line), "f %d//%d %d//%d %d//%d\n", a, a, bIdx, bIdx, c, c);
+                        else
+                            len = std::snprintf(line, sizeof(line), "f %d %d %d\n", a, bIdx, c);
+                        chunk.append(line, len);
+                        if (chunk.size() >= (512u << 10)) flushChunk();
+                    }
+                }
+                flushChunk();
+                out.close();
+
+                if (out)
+                {
+                    ok = true;
+                    status = (isObj ? "Exported OBJ: " : "Exported PLY: ") + path.filename().string();
+                }
+                else
+                {
+                    status = "Export failed: disk write error";
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(m_exportMutex);
+                m_exportOk = ok;
+                m_exportStatus = status;
+                m_exportPath = path.string();
+                m_exportVerts = vertCount;
+                m_exportTris = triCount;
+            }
+            m_exportInProgress.store(false, std::memory_order_release);
+            m_exportDone.store(true, std::memory_order_release);
+        });
+
     return true;
+}
+
+bool FusionScanner::ExportPly(const std::filesystem::path& path)
+{
+    return StartAsyncExport(path, false);
 }
 
 bool FusionScanner::ExportObj(const std::filesystem::path& path)
 {
-    if (!m_recon)
-    {
-        m_snapshot.statusText = "Cannot export: scanner not active";
-        return false;
-    }
-
-    auto* recon = static_cast<INuiFusionReconstruction*>(m_recon);
-    INuiFusionMesh* mesh = nullptr;
-    const HRESULT hr = recon->CalculateMesh(1, &mesh);
-    if (FAILED(hr) || !mesh)
-    {
-        m_snapshot.statusText = "CalculateMesh failed";
-        return false;
-    }
-
-    const UINT vertCount = mesh->VertexCount();
-    const UINT normCount = mesh->NormalCount();
-    const UINT idxCount = mesh->TriangleVertexIndexCount();
-    const UINT triCount = idxCount / 3u;
-
-    const Vector3* verts = nullptr;
-    const Vector3* norms = nullptr;
-    const int* indices = nullptr;
-
-    if (vertCount == 0 || triCount == 0 ||
-        FAILED(mesh->GetVertices(&verts)) ||
-        FAILED(mesh->GetTriangleIndices(&indices)) ||
-        !verts || !indices)
-    {
-        mesh->Release();
-        m_snapshot.statusText = "Export failed: empty mesh";
-        return false;
-    }
-
-    const bool hasNormals = (normCount == vertCount && SUCCEEDED(mesh->GetNormals(&norms)) && norms != nullptr);
-
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
-    if (!out.is_open())
-    {
-        mesh->Release();
-        m_snapshot.statusText = "Export failed: could not open file";
-        return false;
-    }
-
-    out << "# Exported by Kinect v2 Studio DX11 (Kinect20.Fusion.dll)\n";
-    out << "# Vertices: " << vertCount << ", Triangles: " << triCount << "\n";
-
-    for (UINT i = 0; i < vertCount; ++i)
-        out << "v " << verts[i].x << ' ' << -verts[i].y << ' ' << -verts[i].z << '\n';
-
-    if (hasNormals)
-    {
-        for (UINT i = 0; i < vertCount; ++i)
-            out << "vn " << norms[i].x << ' ' << -norms[i].y << ' ' << -norms[i].z << '\n';
-    }
-
-    for (UINT t = 0; t < triCount; ++t)
-    {
-        const UINT base = t * 3u;
-        const int a = indices[base] + 1;
-        const int b = indices[base + 1] + 1;
-        const int c = indices[base + 2] + 1;
-        if (hasNormals)
-            out << "f " << a << "//" << a << ' ' << b << "//" << b << ' ' << c << "//" << c << '\n';
-        else
-            out << "f " << a << ' ' << b << ' ' << c << '\n';
-    }
-
-    out.close();
-    mesh->Release();
-
-    m_snapshot.lastExportPath = path.string();
-    m_snapshot.lastExportVerts = vertCount;
-    m_snapshot.lastExportTris = triCount;
-    m_snapshot.statusText = "Exported OBJ: " + path.filename().string();
-    return true;
+    return StartAsyncExport(path, true);
 }
 
 void FusionScanner::ReleaseFrames()
@@ -677,6 +745,7 @@ void FusionScanner::ReleasePreviewTexture()
 
 void FusionScanner::Shutdown()
 {
+    JoinExportThread();
     ReleaseVolume();
     ReleaseFrames();
     ReleasePreviewTexture();

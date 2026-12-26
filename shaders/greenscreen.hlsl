@@ -26,18 +26,13 @@ cbuffer GreenscreenCB : register(b0)
     float  gGain;
     float  gIrPreviewGain;
     int    gDepthFeedStyle;
-    int    gSensorsPackMode;
-
-    float  gHybridIrBlend;
-    float  gHybridChromaBoost;
-    int    gHybridApplyMask;
-    float  gPad2;
+    int    gVisMaskEnabled;
 
     float2 gCustomUvScale;
     float2 gCustomUvOffset;
 
-    int    gVisMaskEnabled;
     int    gBgEffect;
+    float  gPadBg;
     float2 gInvBgSize;
 
     float3 gBgSolidColor;
@@ -50,8 +45,8 @@ SamplerState PointClamp  : register(s1);
 // Common texture slots
 Texture2D<float4> ColorImage        : register(t0);
 Texture2D<float>  CleanDepthImage   : register(t1);
-Texture2D<uint>   IrImage           : register(t2);
-Texture2D<float>  BodyIndexImage    : register(t3);
+Texture2D<float>  IrImage           : register(t2); // 512x424 R16_UNORM SRV (bilinear-filterable)
+Texture2D<float2> BodyIndexImage    : register(t3); // 512x424 R8G8_UNORM (R = held body index)
 Texture2D<float2> DepthMappingImage : register(t4);
 Texture2D<float2> ColorMappingImage : register(t5);
 Texture2D<float>  MaskImage         : register(t6);
@@ -91,8 +86,7 @@ float ComputeDepthValue(float depthMm, bool validCoord)
 
 float ComputeIrLuma(float2 depthUv)
 {
-    int2 coord = clamp(int2(depthUv * float2(512.0, 424.0)), int2(0, 0), int2(511, 423));
-    float irNorm = (float)IrImage.Load(int3(coord, 0)) / 65535.0;
+    float irNorm = IrImage.Sample(LinearClamp, depthUv).r;
     float v = saturate(irNorm * gIrPreviewGain);
     return pow(max(v, 0.0), 0.75);
 }
@@ -116,13 +110,40 @@ float2 MapSensorUv(float2 uv, out bool valid)
             return float2(-1.0, -1.0);
         }
         float2 depthPx = DepthMappingImage.Sample(PointClamp, cuv).xy;
-        float2 duv = depthPx * gInvDepthSize;
-        valid = isfinite(duv.x) && isfinite(duv.y) &&
-                duv.x > 0.0 && duv.y > 0.0 && duv.x < 1.0 && duv.y < 1.0;
-        return duv;
+        valid = isfinite(depthPx.x) && isfinite(depthPx.y) &&
+                depthPx.x >= 0.0 && depthPx.y >= 0.0 &&
+                depthPx.x < 512.0 && depthPx.y < 424.0;
+        return (depthPx + 0.5) * gInvDepthSize;
     }
     valid = true;
     return uv;
+}
+
+// Recover nearest valid sensor UV around silhouette parallax holes so blurred/choked edges don't hard-clip
+float2 MapSensorUvWithEdgeFallback(float2 uv, out bool valid)
+{
+    float2 suv = MapSensorUv(uv, valid);
+    if (valid || gUseDepthMapping == 0)
+        return suv;
+
+    static const float2 kProbes[4] = {
+        float2( 3.0,  0.0),
+        float2(-3.0,  0.0),
+        float2( 0.0,  3.0),
+        float2( 0.0, -3.0)
+    };
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        bool v = false;
+        float2 puv = MapSensorUv(uv + kProbes[k] * gInvOutputSize, v);
+        if (v)
+        {
+            valid = true;
+            return puv;
+        }
+    }
+    return suv;
 }
 
 float DepthToNormalized(float d)
@@ -155,50 +176,65 @@ float3 DepthToColormap(float d)
 
 float4 PSBuildMask(VSOut i) : SV_Target
 {
-    float2 texCoords = i.uv;
-    bool validCoord = true;
-
     if (gUseDepthMapping != 0)
     {
         bool inBounds;
-        float2 cuv = MapColorUv(i.uv, inBounds);
+        MapColorUv(i.uv, inBounds);
         if (!inBounds)
             return float4(0.0, 0.0, 0.0, 1.0);
-
-        float2 depthPx = DepthMappingImage.Sample(PointClamp, cuv).xy;
-        texCoords = depthPx * gInvDepthSize;
-        validCoord = isfinite(texCoords.x) && isfinite(texCoords.y) &&
-                     texCoords.x > 0.0 && texCoords.y > 0.0 &&
-                     texCoords.x < 1.0 && texCoords.y < 1.0;
     }
 
-    float bodyIndex = BodyIndexImage.Sample(PointClamp, texCoords).r;
-    float depthMm = CleanDepthImage.Sample(PointClamp, texCoords).r;
+    // Fast path for Opaque when visibility mask is disabled
+    if (gMode == 6 && gVisMaskEnabled == 0)
+        return float4(1.0, 1.0, 1.0, 1.0);
 
-    int2 irCoord = clamp(int2(texCoords * float2(512.0, 424.0)), int2(0, 0), int2(511, 423));
-    float irNorm = (float)IrImage.Load(int3(irCoord, 0)) / 65535.0;
-    float irScaled = saturate(irNorm * gIrPreviewGain);
-    float irSoft = max(gIrSoftness, 0.001);
-    float irVal = validCoord ? smoothstep(gIrThreshold - irSoft, gIrThreshold + irSoft, irScaled) : 0.0;
-
-    float bodyVal = ComputeBodyValue(bodyIndex, validCoord);
-    float depthVal = ComputeDepthValue(depthMm, validCoord);
+    bool validCoord = true;
+    float2 texCoords = MapSensorUv(i.uv, validCoord);
 
     float val = 1.0;
-    if (gMode == 0)      // Body or Depth
+    if (gMode == 0) // Body or Depth
+    {
+        float bodyVal = validCoord ? ComputeBodyValue(BodyIndexImage.Sample(PointClamp, texCoords).r, true) : 0.0;
+        float depthVal = validCoord ? ComputeDepthValue(CleanDepthImage.Sample(PointClamp, texCoords).r, true) : 0.0;
         val = max(bodyVal, depthVal);
+    }
     else if (gMode == 1) // BodyIndex
-        val = bodyVal;
+    {
+        val = validCoord ? ComputeBodyValue(BodyIndexImage.Sample(PointClamp, texCoords).r, true) : 0.0;
+    }
     else if (gMode == 2) // BodyIndex + Depth Gate
+    {
+        float bodyVal = validCoord ? ComputeBodyValue(BodyIndexImage.Sample(PointClamp, texCoords).r, true) : 0.0;
+        float depthVal = validCoord ? ComputeDepthValue(CleanDepthImage.Sample(PointClamp, texCoords).r, true) : 0.0;
         val = min(bodyVal, depthVal);
+    }
     else if (gMode == 3) // Depth Key
-        val = depthVal;
+    {
+        val = validCoord ? ComputeDepthValue(CleanDepthImage.Sample(PointClamp, texCoords).r, true) : 0.0;
+    }
     else if (gMode == 4) // Depth Key (Inverted)
+    {
+        float depthVal = validCoord ? ComputeDepthValue(CleanDepthImage.Sample(PointClamp, texCoords).r, true) : 0.0;
         val = 1.0 - depthVal;
+    }
     else if (gMode == 5) // IR Intensity
-        val = irVal;
-    else                 // Opaque
+    {
+        if (validCoord)
+        {
+            float irNorm = IrImage.Sample(LinearClamp, texCoords).r;
+            float irScaled = saturate(irNorm * gIrPreviewGain);
+            float irSoft = max(gIrSoftness, 0.001);
+            val = smoothstep(gIrThreshold - irSoft, gIrThreshold + irSoft, irScaled);
+        }
+        else
+        {
+            val = 0.0;
+        }
+    }
+    else // Opaque
+    {
         val = 1.0;
+    }
 
     // Static paintable visibility mask (exact obs-kinect/visibility_mask.effect semantics)
     if (gVisMaskEnabled != 0 && validCoord)
@@ -316,10 +352,10 @@ float4 PSBgDownsample(VSOut i) : SV_Target
     else
     {
         float2 colorPx = ColorMappingImage.Sample(PointClamp, i.uv).xy;
-        float2 cUv = colorPx * gInvColorSize;
-        bool validC = isfinite(cUv.x) && isfinite(cUv.y) &&
-                      cUv.x >= 0.0 && cUv.y >= 0.0 &&
-                      cUv.x <= 1.0 && cUv.y <= 1.0;
+        bool validC = isfinite(colorPx.x) && isfinite(colorPx.y) &&
+                      colorPx.x >= 0.0 && colorPx.y >= 0.0 &&
+                      colorPx.x < 1920.0 && colorPx.y < 1080.0;
+        float2 cUv = (colorPx + 0.5) * gInvColorSize;
         rgb = validC ? ColorImage.Sample(LinearClamp, cUv).rgb : float3(0.0, 0.0, 0.0);
     }
     rgb = saturate(rgb * gExposureMul * gGain);
@@ -364,10 +400,10 @@ float4 PSComposite(VSOut i) : SV_Target
     else
     {
         float2 colorPx = ColorMappingImage.Sample(PointClamp, i.uv).xy;
-        float2 cUv = colorPx * gInvColorSize;
-        bool validC = isfinite(cUv.x) && isfinite(cUv.y) &&
-                      cUv.x >= 0.0 && cUv.y >= 0.0 &&
-                      cUv.x <= 1.0 && cUv.y <= 1.0;
+        bool validC = isfinite(colorPx.x) && isfinite(colorPx.y) &&
+                      colorPx.x >= 0.0 && colorPx.y >= 0.0 &&
+                      colorPx.x < 1920.0 && colorPx.y < 1080.0;
+        float2 cUv = (colorPx + 0.5) * gInvColorSize;
         rgb = validC ? ColorImage.Sample(LinearClamp, cUv).rgb : float3(0.0, 0.0, 0.0);
     }
 
@@ -388,18 +424,6 @@ float4 PSComposite(VSOut i) : SV_Target
         rgb *= a;
 
     return float4(rgb, a);
-}
-
-float4 PSPreviewDepth(VSOut i) : SV_Target
-{
-    float d = CleanDepthImage.Sample(PointClamp, i.uv).r;
-    return float4(DepthToColormap(d), 1.0);
-}
-
-float4 PSPreviewIR(VSOut i) : SV_Target
-{
-    float v = ComputeIrLuma(i.uv);
-    return float4(v, v, v, 1.0);
 }
 
 // ---- Raw native 512x424 specialty shaders (never warped by depth mapping) ----
@@ -426,13 +450,13 @@ float4 PSDepthRaw(VSOut i) : SV_Target
 // ---- Processed output-resolution shaders (unified aligned space with MaskImage) ----
 float4 PSIrRgba(VSOut i) : SV_Target
 {
-    bool valid;
-    float2 suv = MapSensorUv(i.uv, valid);
-    if (!valid)
+    float a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
+    if (a <= 0.001)
         return float4(0.0, 0.0, 0.0, 0.0);
 
-    float v = ComputeIrLuma(suv);
-    float a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
+    bool valid;
+    float2 suv = MapSensorUvWithEdgeFallback(i.uv, valid);
+    float v = valid ? ComputeIrLuma(suv) : 0.0;
     float3 rgb = float3(v, v, v);
     if (gPremultiply != 0)
         rgb *= a;
@@ -441,12 +465,13 @@ float4 PSIrRgba(VSOut i) : SV_Target
 
 float4 PSDepthRgba(VSOut i) : SV_Target
 {
-    bool valid;
-    float2 suv = MapSensorUv(i.uv, valid);
-    if (!valid)
+    float a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
+    if (a <= 0.001)
         return float4(0.0, 0.0, 0.0, 0.0);
 
-    float d = CleanDepthImage.Sample(PointClamp, suv).r;
+    bool valid;
+    float2 suv = MapSensorUvWithEdgeFallback(i.uv, valid);
+    float d = valid ? CleanDepthImage.Sample(PointClamp, suv).r : 0.0;
     float3 rgb;
     if (gDepthFeedStyle == 1)
         rgb = DepthToColormap(d);
@@ -456,7 +481,6 @@ float4 PSDepthRgba(VSOut i) : SV_Target
         rgb = float3(v, v, v);
     }
 
-    float a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
     if (gPremultiply != 0)
         rgb *= a;
     return float4(rgb, a);
@@ -475,93 +499,26 @@ float4 PSMaskMatte(VSOut i) : SV_Target
     return float4(m, m, m, 1.0);
 }
 
-float4 PSPackedSensors(VSOut i) : SV_Target
+// ---- Preview-only Visibility Mask Overlays (never sent to Spout2/NDI) ----
+float4 ColorizeVisMask(float2 vm)
 {
-    bool valid;
-    float2 suv = MapSensorUv(i.uv, valid);
-    if (!valid)
-        return (gSensorsPackMode == 1) ? float4(0.0, 0.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 1.0);
-
-    float d = CleanDepthImage.Sample(PointClamp, suv).r;
-    float ir = ComputeIrLuma(suv);
-    float mask = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
-
-    if (gSensorsPackMode == 1)
-    {
-        uint dMm = (uint)clamp(round(d), 0.0, 65535.0);
-        float hi = (float)(dMm >> 8) / 255.0;
-        float lo = (float)(dMm & 255u) / 255.0;
-        return float4(hi, lo, ir, mask);
-    }
-
-    return float4(DepthToNormalized(d), ir, mask, 1.0);
+    if (vm.g <= 0.005)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    // Keep (R > 0.5) = emerald green, Hide (R <= 0.5) = crimson red
+    float3 col = (vm.r > 0.5) ? float3(0.14, 0.92, 0.45) : float3(0.95, 0.22, 0.22);
+    return float4(col, saturate(vm.g) * 0.42);
 }
 
-float4 PSHybridIrRgb(VSOut i) : SV_Target
+float4 PSVisMaskOverlayProc(VSOut i) : SV_Target
 {
     bool valid;
     float2 suv = MapSensorUv(i.uv, valid);
     if (!valid)
-    {
-        if (gUseDepthMapping != 0)
-        {
-            bool inBounds;
-            float2 cuv = MapColorUv(i.uv, inBounds);
-            if (!inBounds)
-                return (gHybridApplyMask != 0) ? float4(0.0, 0.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 1.0);
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return ColorizeVisMask(VisMaskImage.Sample(LinearClamp, suv).rg);
+}
 
-            float3 rgbFallback = saturate(ColorImage.Sample(LinearClamp, cuv).rgb * gExposureMul * gGain);
-            float aFb = (gHybridApplyMask != 0) ? saturate(MaskImage.Sample(LinearClamp, i.uv).r) : 1.0;
-            if (gHybridApplyMask != 0 && gPremultiply != 0)
-                rgbFallback *= aFb;
-            return float4(rgbFallback, aFb);
-        }
-        return (gHybridApplyMask != 0) ? float4(0.0, 0.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    float irLuma = ComputeIrLuma(suv);
-    bool validC = false;
-    float3 rgb = float3(irLuma, irLuma, irLuma);
-
-    if (gUseDepthMapping != 0)
-    {
-        bool inBounds;
-        float2 cuv = MapColorUv(i.uv, inBounds);
-        if (!inBounds)
-            return (gHybridApplyMask != 0) ? float4(0.0, 0.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 1.0);
-        rgb = saturate(ColorImage.Sample(LinearClamp, cuv).rgb * gExposureMul * gGain);
-        validC = true;
-    }
-    else
-    {
-        float2 colorPx = ColorMappingImage.Sample(PointClamp, suv).xy;
-        float2 cUv = colorPx * gInvColorSize;
-        validC = isfinite(cUv.x) && isfinite(cUv.y) &&
-                 cUv.x >= 0.0 && cUv.y >= 0.0 &&
-                 cUv.x <= 1.0 && cUv.y <= 1.0;
-        if (validC)
-            rgb = saturate(ColorImage.Sample(LinearClamp, cUv).rgb * gExposureMul * gGain);
-    }
-
-    if (validC)
-    {
-        float y  = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        float cb = (rgb.b - y) * gHybridChromaBoost;
-        float cr = (rgb.r - y) * gHybridChromaBoost;
-        float yOut = lerp(y, irLuma, saturate(gHybridIrBlend));
-        rgb = saturate(float3(
-            yOut + cr,
-            yOut - (0.2126 * cr + 0.0722 * cb) / 0.7152,
-            yOut + cb));
-    }
-
-    float a = 1.0;
-    if (gHybridApplyMask != 0)
-    {
-        a = saturate(MaskImage.Sample(LinearClamp, i.uv).r);
-        if (gPremultiply != 0)
-            rgb *= a;
-    }
-
-    return float4(rgb, a);
+float4 PSVisMaskOverlayNative(VSOut i) : SV_Target
+{
+    return ColorizeVisMask(VisMaskImage.Sample(LinearClamp, i.uv).rg);
 }

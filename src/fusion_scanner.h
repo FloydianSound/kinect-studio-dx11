@@ -5,9 +5,12 @@
 
 #include <d3d11.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 
 struct FusionSnapshot
 {
@@ -15,6 +18,7 @@ struct FusionSnapshot
     bool     volumeActive = false;
     bool     paused = false;
     bool     trackingOk = false;
+    bool     exportInProgress = false;
     uint32_t framesIntegrated = 0;
     uint32_t consecutiveTrackFailures = 0;
     float    alignmentEnergy = 0.0f;
@@ -46,6 +50,9 @@ public:
     void SetPaused(bool paused);
     bool IsActive() const { return m_snapshot.volumeActive; }
 
+    // Polls background export thread completion and refreshes snapshot status.
+    void PollExport();
+
     // Integrates new depth frames and refreshes the shaded preview SRV.
     void Update(
         ID3D11Device* device,
@@ -53,7 +60,7 @@ public:
         const KinectFrameSnapshot& snap,
         const AppSettings& settings);
 
-    // Calculates the marching-cubes mesh and writes ASCII .ply or Wavefront .obj.
+    // Extracts mesh on main thread (COM-safe) and writes ASCII .ply / .obj asynchronously on a worker thread.
     bool ExportPly(const std::filesystem::path& path);
     bool ExportObj(const std::filesystem::path& path);
 
@@ -70,6 +77,8 @@ private:
     void ReleaseVolume();
     void ReleasePreviewTexture();
     bool UpdatePreviewImage(ID3D11Device* device, ID3D11DeviceContext* ctx);
+    bool StartAsyncExport(const std::filesystem::path& path, bool isObj);
+    void JoinExportThread();
 
     void* m_dllModule = nullptr;
     void* m_fnGetDeviceInfo = nullptr;
@@ -99,6 +108,17 @@ private:
     ID3D11ShaderResourceView* m_previewSrv = nullptr;
     uint32_t                  m_previewW = 0;
     uint32_t                  m_previewH = 0;
+
+    // Async disk export state
+    std::thread       m_exportThread;
+    std::atomic<bool> m_exportInProgress{ false };
+    std::atomic<bool> m_exportDone{ false };
+    std::mutex        m_exportMutex;
+    bool              m_exportOk = false;
+    std::string       m_exportStatus;
+    std::string       m_exportPath;
+    uint32_t          m_exportVerts = 0;
+    uint32_t          m_exportTris = 0;
 
     FusionSnapshot m_snapshot{};
 };

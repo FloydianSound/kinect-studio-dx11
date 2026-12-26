@@ -1,5 +1,5 @@
-// Depth cleanup compute pipeline (512x424, top-down v=0 top)
-// Entry points: CSDepthTemporal, CSDepthHoleClose, CSDepthBilateral
+// Depth & BodyIndex cleanup compute pipeline (512x424, top-down v=0 top)
+// Entry points: CSDepthTemporal, CSDepthHoleClose, CSDepthBilateral, CSBodyIndexHold
 
 cbuffer DepthCleanupCB : register(b0)
 {
@@ -12,7 +12,8 @@ cbuffer DepthCleanupCB : register(b0)
     float gBilateralSigmaRangeMm;
     float gBilateralStrength;
     uint  gCleanupEnabled;
-    float2 gPad;
+    float gBodyHoldFrames;
+    float gPad;
 };
 
 Texture2D<uint>   RawDepthTex      : register(t0);
@@ -182,4 +183,39 @@ void CSDepthBilateral(uint3 dtid : SV_DispatchThreadID)
 
     float filtered = (sumW > 0.0) ? (sumVal / sumW) : center;
     CleanDepthTex[p] = lerp(center, filtered, saturate(gBilateralStrength));
+}
+
+Texture2D<float>    RawBodyTex  : register(t0);
+Texture2D<float2>   PrevBodyTex : register(t1);
+RWTexture2D<float2> CurrBodyTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void CSBodyIndexHold(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= gDims.x || dtid.y >= gDims.y)
+        return;
+
+    int2 p = int2(dtid.xy);
+    float rawNorm = RawBodyTex.Load(int3(p, 0));
+    uint rawBody = (uint)round(rawNorm * 255.0);
+
+    uint maxHold = (uint)round(max(0.0, gBodyHoldFrames));
+    if (gCleanupEnabled == 0u || maxHold == 0u || rawBody < 6u)
+    {
+        CurrBodyTex[p] = float2(rawNorm, 0.0);
+        return;
+    }
+
+    float2 prev = PrevBodyTex.Load(int3(p, 0));
+    uint prevBody = (uint)round(prev.x * 255.0);
+    uint prevAge  = (uint)round(prev.y * 255.0);
+
+    if (prevBody < 6u && prevAge < maxHold)
+    {
+        CurrBodyTex[p] = float2((float)prevBody / 255.0, (float)(prevAge + 1u) / 255.0);
+    }
+    else
+    {
+        CurrBodyTex[p] = float2(1.0, (float)maxHold / 255.0);
+    }
 }
