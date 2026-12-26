@@ -107,8 +107,13 @@ enum class VisibilityBrushMode : int
 
 struct AppSettings
 {
-    // Sensor
+    // Sensor & Performance Power Controls
     bool autoConnect = true;
+    bool tab2dEnabled = true;      // Master power toggle for 2D Greenscreen & 2D Spout/NDI
+    bool tab3dEnabled = true;      // Master power toggle for 3D Point Cloud Stage
+    bool tabAudioEnabled = true;   // Master power toggle for AudioBeam DSP/radar
+    bool soloActiveTab = false;    // When ON, pauses inactive tabs' GPU/Spout/NDI work
+    bool pausePreview = false;     // Live Show Mode: hides UI preview tiles while Spout/NDI run at 30 FPS
 
     // Output resolution (shared across all 6 processed Spout2 feeds; raw extras stay native)
     OutputResolution outputResolution = OutputResolution::HD_1920x1080;

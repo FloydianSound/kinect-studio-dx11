@@ -254,6 +254,11 @@ void KinectCapture::SetNeedColorMap(bool needed)
     m_needColorMap.store(needed);
 }
 
+void KinectCapture::SetNeedAudio(bool needed)
+{
+    m_needAudio.store(needed);
+}
+
 void KinectCapture::SetCameraControlSettings(const CameraControlSettings& cfg)
 {
     {
@@ -946,6 +951,9 @@ void KinectCapture::AudioWorkerLoop(void* audioReaderPtr, void* audioBeamPtr)
 
         if (!m_running.load())
             break;
+
+        if (!m_needAudio.load())
+            continue;
 
         // Apply beam mode / manual steering when requested
         if (audioBeam)

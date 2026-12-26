@@ -239,26 +239,6 @@ namespace
 
         dl->PopClipRect();
     }
-    void DrawCheckerboard(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float cellSize)
-    {
-        const ImU32 c0 = IM_COL32(34, 37, 42, 255);
-        const ImU32 c1 = IM_COL32(50, 54, 62, 255);
-        dl->PushClipRect(pMin, pMax, true);
-        dl->AddRectFilled(pMin, pMax, c0);
-        int rows = static_cast<int>((pMax.y - pMin.y) / cellSize) + 1;
-        int cols = static_cast<int>((pMax.x - pMin.x) / cellSize) + 1;
-        for (int r = 0; r < rows; ++r)
-        {
-            for (int c = (r & 1); c < cols; c += 2)
-            {
-                ImVec2 a(pMin.x + c * cellSize, pMin.y + r * cellSize);
-                ImVec2 b(std::min(a.x + cellSize, pMax.x), std::min(a.y + cellSize, pMax.y));
-                dl->AddRectFilled(a, b, c1);
-            }
-        }
-        dl->PopClipRect();
-    }
-
     ImVec2 FitAspect(const ImVec2& avail, uint32_t texW, uint32_t texH)
     {
         if (texW == 0 || texH == 0 || avail.x <= 1.0f || avail.y <= 1.0f)
@@ -283,6 +263,73 @@ namespace
         else
             ImGui::TextDisabled("OFF");
     }
+}
+
+void StudioUI::Initialize(ID3D11Device* device)
+{
+    Shutdown();
+    if (!device)
+        return;
+
+    // 256x256 pre-tiled 16px-cell checkerboard texture: replaces thousands of per-frame ImGui quads with <= 6 quads
+    constexpr uint32_t kSize = 256;
+    constexpr uint32_t kCell = 16;
+    std::vector<uint32_t> pixels(static_cast<size_t>(kSize) * kSize);
+    constexpr uint32_t c0 = 0xFF2A2522u; // RGBA(34, 37, 42, 255)
+    constexpr uint32_t c1 = 0xFF3E3632u; // RGBA(50, 54, 62, 255)
+    for (uint32_t y = 0; y < kSize; ++y)
+    {
+        for (uint32_t x = 0; x < kSize; ++x)
+        {
+            const bool odd = (((x / kCell) ^ (y / kCell)) & 1u) != 0u;
+            pixels[static_cast<size_t>(y) * kSize + x] = odd ? c1 : c0;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = kSize;
+    desc.Height = kSize;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = pixels.data();
+    init.SysMemPitch = kSize * 4;
+
+    if (SUCCEEDED(device->CreateTexture2D(&desc, &init, &m_checkerTex)))
+        device->CreateShaderResourceView(m_checkerTex.Get(), nullptr, &m_checkerSRV);
+}
+
+void StudioUI::Shutdown()
+{
+    m_checkerSRV.Reset();
+    m_checkerTex.Reset();
+}
+
+void StudioUI::DrawCheckerboardFast(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float cellSize) const
+{
+    if (!m_checkerSRV)
+    {
+        dl->AddRectFilled(pMin, pMax, IM_COL32(34, 37, 42, 255));
+        return;
+    }
+
+    // Each 256x256 texture holds 16x16 cells; scale tile size so each square equals cellSize
+    const float tilePx = std::max(32.0f, cellSize * 16.0f);
+    const ImTextureID texId = reinterpret_cast<ImTextureID>(m_checkerSRV.Get());
+    dl->PushClipRect(pMin, pMax, true);
+    for (float y = pMin.y; y < pMax.y; y += tilePx)
+    {
+        for (float x = pMin.x; x < pMax.x; x += tilePx)
+        {
+            dl->AddImage(texId, ImVec2(x, y), ImVec2(x + tilePx, y + tilePx));
+        }
+    }
+    dl->PopClipRect();
 }
 
 void StudioUI::ApplyTheme(float dpiScale)
@@ -455,7 +502,7 @@ void StudioUI::DrawFeedTile(
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (drawCheckerboard)
-        DrawCheckerboard(dl, imgMin, imgMax, 12.0f * dpiScale);
+        DrawCheckerboardFast(dl, imgMin, imgMax, 12.0f * dpiScale);
     else
         dl->AddRectFilled(imgMin, imgMax, IM_COL32(10, 12, 16, 255));
 
@@ -631,32 +678,113 @@ StudioActions StudioUI::Render(
     ImGui::Begin("##StudioRoot", nullptr, rootFlags);
     ImGui::PopStyleVar();
 
+    // Global Performance & Power Bar (always visible across every tab)
+    {
+        auto drawPowerState = [&](bool enabled, bool active) {
+            ImGui::SameLine(0.0f, 3.0f * dpiScale);
+            if (!enabled)
+                ImGui::TextColored(ImVec4(0.88f, 0.42f, 0.32f, 0.90f), "[OFF]");
+            else if (active)
+                ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.50f, 1.00f), "[RUN]");
+            else
+                ImGui::TextDisabled("[IDLE]");
+        };
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Power:");
+        ImGui::SameLine();
+        ImGui::Checkbox("2D", &settings.tab2dEnabled);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Master toggle for 2D greenscreen GPU passes, 2D Spout2 feeds, and 2D NDI.\n[RUN]=active, [IDLE]=0%% GPU (tab/outputs inactive), [OFF]=force disabled.");
+        drawPowerState(settings.tab2dEnabled, tel.active2d);
+
+        ImGui::SameLine(0.0f, 10.0f * dpiScale);
+        ImGui::Checkbox("3D", &settings.tab3dEnabled);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Master toggle for 3D Point Cloud GPU rendering and kinect_v2_3d.\n[RUN]=active, [IDLE]=0%% GPU (already sleeping), [OFF]=force disabled.");
+        drawPowerState(settings.tab3dEnabled, tel.active3d);
+
+        ImGui::SameLine(0.0f, 10.0f * dpiScale);
+        ImGui::Checkbox("Audio", &settings.tabAudioEnabled);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("AudioBeam DSP capture (0%% GPU, CPU only).\n[RUN]=active on Audio tab / Mic gizmo, [IDLE]=sleeping, [OFF]=force disabled.");
+        drawPowerState(settings.tabAudioEnabled, tel.activeAudio);
+
+        ImGui::SameLine(0.0f, 12.0f * dpiScale);
+        ImGui::Checkbox("Solo Tab", &settings.soloActiveTab);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Automatically pause inactive tabs' GPU, Spout2, and NDI work.\nTurn OFF during live shows if you need 2D and 3D simultaneously.");
+
+        ImGui::SameLine(0.0f, 10.0f * dpiScale);
+        if (settings.pausePreview)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.08f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.54f, 0.12f, 1.0f));
+            if (ImGui::Button("Show Mode: Preview PAUSED"))
+                settings.pausePreview = false;
+            ImGui::PopStyleColor(2);
+        }
+        else
+        {
+            if (ImGui::Button("Pause Preview (Show Mode)"))
+                settings.pausePreview = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Hides UI preview tiles to save GPU for Resolume while active Spout2 / NDI 6 outputs keep running at 30 FPS.\nMinimizing the window also pauses UI rendering automatically.");
+
+        int activeSpoutCount = 0;
+        for (const auto& st : tel.spoutStatus)
+            if (st.active) ++activeSpoutCount;
+
+        char telBuf[280];
+        if (tel.gpuTimings.valid)
+        {
+            std::snprintf(
+                telBuf, sizeof(telBuf),
+                "UI %.0f | GPU %.2f ms | C %.0f / D %.0f | Spout %d | NDI %s | RAM %.0f MB | Err %u",
+                tel.renderFps, tel.gpuTimings.totalMs, tel.colorFps, tel.depthFps,
+                activeSpoutCount, tel.ndiStatus.active ? "ON" : "OFF",
+                tel.workingSetMb, tel.d3d11Errors);
+        }
+        else
+        {
+            std::snprintf(
+                telBuf, sizeof(telBuf),
+                "UI %.0f | C %.0f / D %.0f | Spout %d | NDI %s | RAM %.0f MB | Err %u",
+                tel.renderFps, tel.colorFps, tel.depthFps,
+                activeSpoutCount, tel.ndiStatus.active ? "ON" : "OFF",
+                tel.workingSetMb, tel.d3d11Errors);
+        }
+
+        const float rightStart = ImGui::GetWindowWidth() - ImGui::CalcTextSize(telBuf).x - 18.0f * dpiScale;
+        if (rightStart > ImGui::GetCursorPosX() + 12.0f * dpiScale)
+        {
+            ImGui::SameLine();
+            ImGui::SetCursorPosX(rightStart);
+            const ImVec4 telColor = (tel.d3d11Errors == 0)
+                ? ImVec4(0.65f, 0.88f, 0.92f, 1.0f)
+                : ImVec4(1.00f, 0.42f, 0.36f, 1.0f);
+            ImGui::TextColored(telColor, "%s", telBuf);
+            if (tel.gpuTimings.valid && ImGui::IsItemHovered())
+            {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted("GPU Shader Time Breakdown (EMA):");
+                ImGui::Separator();
+                ImGui::Text("Depth/Body CS:  %.2f ms", tel.gpuTimings.depthCsMs);
+                ImGui::Text("2D Greenscreen: %.2f ms", tel.gpuTimings.pass2dMs);
+                ImGui::Text("3D Stage:       %.2f ms", tel.gpuTimings.stage3dMs);
+                ImGui::Separator();
+                ImGui::Text("Total Shaders:  %.2f ms", tel.gpuTimings.totalMs);
+                ImGui::EndTooltip();
+            }
+        }
+    }
+
     if (ImGui::BeginTabBar("##MainTabs"))
     {
         if (ImGui::BeginTabItem("Live Studio"))
         {
             m_activeTab = 0;
-            ImGui::SameLine();
-            int activeSpoutCount = 0;
-            for (const auto& st : tel.spoutStatus)
-                if (st.active) ++activeSpoutCount;
-
-            char telBuf[260];
-            std::snprintf(
-                telBuf, sizeof(telBuf),
-                "UI %.0f | Color %.1f | Depth %.1f | Bodies %d | Spout %d | NDI %s | RAM %.0f MB | D3D Err %u",
-                tel.renderFps, tel.colorFps, tel.depthFps,
-                tel.trackedBodies, activeSpoutCount,
-                tel.ndiStatus.active ? "ON" : "OFF",
-                tel.workingSetMb, tel.d3d11Errors);
-            const float rightStart = ImGui::GetWindowWidth() - ImGui::CalcTextSize(telBuf).x - 20.0f * dpiScale;
-            if (rightStart > ImGui::GetCursorPosX() + 16.0f * dpiScale)
-                ImGui::SetCursorPosX(rightStart);
-
-            const ImVec4 telColor = (tel.d3d11Errors == 0)
-                ? ImVec4(0.65f, 0.88f, 0.92f, 1.0f)
-                : ImVec4(1.00f, 0.42f, 0.36f, 1.0f);
-            ImGui::TextColored(telColor, "%s", telBuf);
 
             const float inspectorW = 355.0f * dpiScale;
             const ImVec2 bodyAvail = ImGui::GetContentRegionAvail();
@@ -1094,6 +1222,32 @@ StudioActions StudioUI::Render(
                 ImGui::Checkbox("Pixel Probe", &settings.showPixelProbe);
 
                 const ImVec2 gridAvail = ImGui::GetContentRegionAvail();
+                if (!settings.tab2dEnabled)
+                {
+                    ImGui::Dummy(ImVec2(0, std::max(10.0f, gridAvail.y * 0.38f)));
+                    ImGui::SetCursorPosX(std::max(10.0f, (gridAvail.x - 320.0f * dpiScale) * 0.5f));
+                    ImGui::BeginGroup();
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "2D Bridge is OFF (0 GPU / 0 VRAM)");
+                    ImGui::TextDisabled("All 2D greenscreen passes, Spout2 feeds, and 2D NDI are paused.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Turn On 2D Bridge", ImVec2(200.0f * dpiScale, 32.0f * dpiScale)))
+                        settings.tab2dEnabled = true;
+                    ImGui::EndGroup();
+                }
+                else if (settings.pausePreview)
+                {
+                    ImGui::Dummy(ImVec2(0, std::max(10.0f, gridAvail.y * 0.38f)));
+                    ImGui::SetCursorPosX(std::max(10.0f, (gridAvail.x - 380.0f * dpiScale) * 0.5f));
+                    ImGui::BeginGroup();
+                    ImGui::TextColored(ImVec4(0.28f, 0.90f, 0.55f, 1.0f), "Live Show Mode — Preview Paused");
+                    ImGui::TextDisabled("Active Spout2 & NDI 6 outputs keep running at 30 FPS with minimal GPU overhead.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Resume Preview", ImVec2(200.0f * dpiScale, 32.0f * dpiScale)))
+                        settings.pausePreview = false;
+                    ImGui::EndGroup();
+                }
+                else
+                {
                 struct FeedDesc { const char* id; const char* title; ID3D11ShaderResourceView* srv; uint32_t w; uint32_t h; TileCoordSpace space; bool checker; bool live; };
                 auto isLive = [&](SpoutFeedId id) { return tel.spoutStatus[static_cast<int>(id)].active; };
 
@@ -1186,6 +1340,7 @@ StudioActions StudioUI::Render(
                         }
                     }
                 }
+                } // else (2D preview active)
             }
             ImGui::EndChild();
 
@@ -1333,6 +1488,32 @@ StudioActions StudioUI::Render(
             ImGui::BeginChild("##Stage3DViewport", ImVec2(0, bodyAvail.y), false, ImGuiWindowFlags_NoScrollbar);
             {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
+                if (!settings.tab3dEnabled)
+                {
+                    ImGui::Dummy(ImVec2(0, std::max(10.0f, avail.y * 0.40f)));
+                    ImGui::SetCursorPosX(std::max(10.0f, (avail.x - 320.0f * dpiScale) * 0.5f));
+                    ImGui::BeginGroup();
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "3D Stage is OFF (0 GPU / 0 VRAM)");
+                    ImGui::TextDisabled("3D Point Cloud rendering and kinect_v2_3d are paused.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Turn On 3D Stage", ImVec2(200.0f * dpiScale, 32.0f * dpiScale)))
+                        settings.tab3dEnabled = true;
+                    ImGui::EndGroup();
+                }
+                else if (settings.pausePreview)
+                {
+                    ImGui::Dummy(ImVec2(0, std::max(10.0f, avail.y * 0.40f)));
+                    ImGui::SetCursorPosX(std::max(10.0f, (avail.x - 360.0f * dpiScale) * 0.5f));
+                    ImGui::BeginGroup();
+                    ImGui::TextColored(ImVec4(0.28f, 0.90f, 0.55f, 1.0f), "Live Show Mode — 3D Preview Paused");
+                    ImGui::TextDisabled("kinect_v2_3d & NDI 3D keep running at 30 FPS if enabled.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Resume Preview", ImVec2(200.0f * dpiScale, 32.0f * dpiScale)))
+                        settings.pausePreview = false;
+                    ImGui::EndGroup();
+                }
+                else
+                {
                 const uint32_t w3d = std::max(1u, stage3d.GetWidth());
                 const uint32_t h3d = std::max(1u, stage3d.GetHeight());
                 const float aspect = static_cast<float>(w3d) / static_cast<float>(h3d);
@@ -1396,6 +1577,7 @@ StudioActions StudioUI::Render(
                 dl->AddRectFilled(pMin, pMax, IM_COL32(10, 14, 20, 215), 4.0f * dpiScale);
                 dl->AddRect(pMin, pMax, live3d ? IM_COL32(55, 215, 125, 185) : IM_COL32(60, 175, 205, 140), 4.0f * dpiScale);
                 dl->AddText(ImVec2(pMin.x + 7.0f * dpiScale, pMin.y + 4.0f * dpiScale), IM_COL32(232, 244, 250, 255), badge);
+                } // else (3D preview active)
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
@@ -1470,6 +1652,20 @@ StudioActions StudioUI::Render(
             ImGui::BeginChild("##AudioPlots", ImVec2(0, bodyAvail.y), false, ImGuiWindowFlags_NoScrollbar);
             {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
+                if (!settings.tabAudioEnabled)
+                {
+                    ImGui::Dummy(ImVec2(0, std::max(10.0f, avail.y * 0.40f)));
+                    ImGui::SetCursorPosX(std::max(10.0f, (avail.x - 320.0f * dpiScale) * 0.5f));
+                    ImGui::BeginGroup();
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "Audio Capture is OFF");
+                    ImGui::TextDisabled("AudioBeam DSP and waveform capture are paused.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Turn On Audio", ImVec2(180.0f * dpiScale, 32.0f * dpiScale)))
+                        settings.tabAudioEnabled = true;
+                    ImGui::EndGroup();
+                }
+                else
+                {
                 const ImVec2 rMin = ImGui::GetCursorScreenPos();
                 if (avail.x > 10.0f && avail.y > 10.0f)
                 {
@@ -1559,6 +1755,7 @@ StudioActions StudioUI::Render(
                 dl->AddText(ImVec2(wMin.x + 12.0f * dpiScale, wMin.y + 8.0f * dpiScale), IM_COL32(205, 228, 240, 235), "16 kHz PCM Waveform (Last 1024 samples, 2.5x display gain)");
                 }
                 ImGui::Dummy(ImVec2(std::max(1.0f, avail.x), std::max(1.0f, avail.y)));
+                } // else (audio enabled)
             }
             ImGui::EndChild();
             ImGui::EndTabItem();

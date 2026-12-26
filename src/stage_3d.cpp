@@ -196,7 +196,7 @@ bool Stage3D::Initialize(D3D11Context& d3d, const std::filesystem::path& shaderD
     return true;
 }
 
-void Stage3D::Shutdown()
+void Stage3D::ReleaseRenderTargets()
 {
     m_dsDSV.Reset();
     m_dsTex.Reset();
@@ -211,6 +211,11 @@ void Stage3D::Shutdown()
     m_previewUsesOutput = false;
     m_hasRenderedOnce = false;
     m_lastRenderKey.clear();
+}
+
+void Stage3D::Shutdown()
+{
+    ReleaseRenderTargets();
     m_camTableSRV.Reset();
     m_camTableTex.Reset();
     m_depthReadWrite.Reset();
@@ -537,7 +542,8 @@ bool Stage3D::Render(
         int trackedBodies;
         float sdkFloor[4];
     };
-    Stage3DRenderKey key{};
+    Stage3DRenderKey key;
+    std::memset(&key, 0, sizeof(key));
     key.w = targetW;
     key.h = targetH;
     key.yaw = settings.cam3dYawDeg;

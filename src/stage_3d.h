@@ -31,6 +31,7 @@ public:
         bool* outRendered = nullptr);
 
     void RequestRansacRelevel() { m_requestRansac = true; }
+    void ReleaseRenderTargets();
 
     ID3D11Texture2D* GetOutputTexture() const { return m_rtTex.Get(); }
     ID3D11ShaderResourceView* GetOutputSRV() const { return m_rtSRV.Get(); }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "d3d11_context.h"
 #include "fusion_scanner.h"
 #include "gpu_pipeline.h"
 #include "hd_face_tracker.h"
@@ -31,6 +32,10 @@ struct StudioTelemetry
     float    hwExposureMs = 0.0f;
     float    hwFrameIntervalMs = 0.0f;
     float    hwGain = 0.0f;
+    GpuTimings gpuTimings{};
+    bool     active2d = false;
+    bool     active3d = false;
+    bool     activeAudio = false;
     std::string statusText;
 };
 
@@ -67,6 +72,8 @@ enum class TileCoordSpace : int
 class StudioUI
 {
 public:
+    void Initialize(ID3D11Device* device);
+    void Shutdown();
     void ApplyTheme(float dpiScale);
     StudioActions Render(
         AppSettings& settings,
@@ -109,6 +116,11 @@ private:
         bool& outDoubleClicked,
         bool& outPaintedStrokeFinished,
         float dpiScale);
+
+    void DrawCheckerboardFast(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float cellSize) const;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>          m_checkerTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_checkerSRV;
 
     int m_activeDualHandle = 0;
     ImGuiID m_activeDualId = 0;

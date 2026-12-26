@@ -7,12 +7,14 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <vector>
 
 struct FeedRenderDemand
 {
+    bool needDepthCleanup = true;  // Depth & BodyIndex CS (needed by 2D or 3D)
     bool outputRgba       = true;
     bool irRgba           = false;
     bool depthRgba        = false;
@@ -95,6 +97,7 @@ public:
 
     uint32_t GetOutputWidth() const { return m_outWidth; }
     uint32_t GetOutputHeight() const { return m_outHeight; }
+    void Release2dOutputs();
 
 private:
     bool CompileShaders(D3D11Context& d3d, const std::filesystem::path& shaderDir);
@@ -282,4 +285,6 @@ private:
     bool m_validDepthRaw8 = false;
     bool m_validDepthRaw16 = false;
     bool m_validVisOverlayNative = false;
+    std::chrono::steady_clock::time_point m_lastOutputRgbaTime{};
+    bool m_hasOutputRgbaTime = false;
 };

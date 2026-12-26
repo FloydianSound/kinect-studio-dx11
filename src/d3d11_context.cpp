@@ -104,11 +104,13 @@ bool D3D11Context::Initialize(HWND hwnd, uint32_t width, uint32_t height, bool t
 
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
+    InitGpuQueries();
     return CreateBackBufferRTV();
 }
 
 void D3D11Context::Shutdown()
 {
+    ReleaseGpuQueries();
     if (m_context)
     {
         m_context->ClearState();
@@ -185,6 +187,129 @@ void D3D11Context::Present(bool vsync)
     HRESULT hr = m_swapChain->Present(vsync ? 1 : 0, 0);
     if (FAILED(hr))
         RecordError("SwapChain Present failed");
+}
+
+void D3D11Context::InitGpuQueries()
+{
+    if (!m_device)
+        return;
+
+    D3D11_QUERY_DESC dq{};
+    dq.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    D3D11_QUERY_DESC tq{};
+    tq.Query = D3D11_QUERY_TIMESTAMP;
+
+    for (int i = 0; i < kQueryRingSize; ++i)
+    {
+        m_device->CreateQuery(&dq, &m_disjointQueries[i]);
+        for (int s = 0; s < kTimestampCount; ++s)
+            m_device->CreateQuery(&tq, &m_timestampQueries[i][s]);
+        m_queryUsed[i] = false;
+    }
+    m_queryWriteIdx = 0;
+    m_inGpuFrame = false;
+    m_gpuTimings = {};
+}
+
+void D3D11Context::ReleaseGpuQueries()
+{
+    for (int i = 0; i < kQueryRingSize; ++i)
+    {
+        m_disjointQueries[i].Reset();
+        for (int s = 0; s < kTimestampCount; ++s)
+            m_timestampQueries[i][s].Reset();
+        m_queryUsed[i] = false;
+    }
+    m_inGpuFrame = false;
+}
+
+void D3D11Context::BeginGpuTimings()
+{
+    if (!m_context || !m_disjointQueries[m_queryWriteIdx])
+        return;
+
+    for (int s = 0; s < kTimestampCount; ++s)
+        m_stageMarked[s] = false;
+
+    m_context->Begin(m_disjointQueries[m_queryWriteIdx].Get());
+    m_context->End(m_timestampQueries[m_queryWriteIdx][0].Get());
+    m_stageMarked[0] = true;
+    m_inGpuFrame = true;
+}
+
+void D3D11Context::MarkGpuTimestamp(int stage)
+{
+    if (!m_inGpuFrame || !m_context || stage <= 0 || stage >= kTimestampCount)
+        return;
+
+    // Ensure any earlier skipped stages get stamped at this same point so deltas are valid (>= 0)
+    for (int s = 1; s <= stage; ++s)
+    {
+        if (!m_stageMarked[s] && m_timestampQueries[m_queryWriteIdx][s])
+        {
+            m_context->End(m_timestampQueries[m_queryWriteIdx][s].Get());
+            m_stageMarked[s] = true;
+        }
+    }
+}
+
+void D3D11Context::EndGpuTimings()
+{
+    if (!m_inGpuFrame || !m_context)
+        return;
+
+    MarkGpuTimestamp(kTimestampCount - 1);
+    m_context->End(m_disjointQueries[m_queryWriteIdx].Get());
+    m_queryUsed[m_queryWriteIdx] = true;
+    m_inGpuFrame = false;
+
+    // Read oldest slot in the 3-frame ring buffer without stalling the GPU
+    const int readIdx = (m_queryWriteIdx + 1) % kQueryRingSize;
+    m_queryWriteIdx = readIdx;
+
+    if (!m_queryUsed[readIdx] || !m_disjointQueries[readIdx])
+        return;
+
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+    if (m_context->GetData(m_disjointQueries[readIdx].Get(), &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+        return;
+
+    if (disjoint.Disjoint || disjoint.Frequency == 0)
+        return;
+
+    UINT64 ts[kTimestampCount]{};
+    for (int s = 0; s < kTimestampCount; ++s)
+    {
+        if (m_context->GetData(m_timestampQueries[readIdx][s].Get(), &ts[s], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            return;
+    }
+
+    const double invFreqMs = 1000.0 / static_cast<double>(disjoint.Frequency);
+    auto deltaMs = [&](int a, int b) -> float {
+        return (ts[b] >= ts[a]) ? static_cast<float>((ts[b] - ts[a]) * invFreqMs) : 0.0f;
+    };
+
+    const float depthCs  = deltaMs(0, 1);
+    const float pass2d   = deltaMs(1, 2);
+    const float stage3d  = deltaMs(2, 3);
+    const float total    = deltaMs(0, 3);
+
+    if (!m_gpuTimings.valid)
+    {
+        m_gpuTimings.depthCsMs  = depthCs;
+        m_gpuTimings.pass2dMs   = pass2d;
+        m_gpuTimings.stage3dMs  = stage3d;
+        m_gpuTimings.totalMs    = total;
+        m_gpuTimings.valid      = true;
+    }
+    else
+    {
+        constexpr float a = 0.12f;
+        m_gpuTimings.depthCsMs  += (depthCs  - m_gpuTimings.depthCsMs)  * a;
+        m_gpuTimings.pass2dMs   += (pass2d   - m_gpuTimings.pass2dMs)   * a;
+        m_gpuTimings.stage3dMs  += (stage3d  - m_gpuTimings.stage3dMs)  * a;
+        m_gpuTimings.totalMs    += (total    - m_gpuTimings.totalMs)    * a;
+    }
 }
 
 uint32_t D3D11Context::DrainInfoQueueErrors()

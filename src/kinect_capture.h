@@ -121,6 +121,7 @@ public:
     void SetNeedColor(bool needed);
     void SetNeedDepthMap(bool needed);
     void SetNeedColorMap(bool needed);
+    void SetNeedAudio(bool needed);
     void SetCameraControlSettings(const CameraControlSettings& cfg);
     void RequestReapplyCameraSettings();
     void SetAudioBeamControl(bool manualMode, float manualAngleRad);
@@ -146,6 +147,7 @@ private:
     std::atomic<bool> m_needColor{true};
     std::atomic<bool> m_needDepthMap{true};
     std::atomic<bool> m_needColorMap{true};
+    std::atomic<bool> m_needAudio{true};
     std::atomic<uint64_t> m_camSettingsVersion{1};
     std::atomic<bool> m_audioManualMode{false};
     std::atomic<float> m_audioManualAngleRad{0.0f};

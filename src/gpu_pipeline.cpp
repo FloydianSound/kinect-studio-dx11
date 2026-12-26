@@ -252,6 +252,29 @@ void GpuPipeline::Shutdown()
     m_validDepthRaw8 = false;
     m_validDepthRaw16 = false;
     m_validVisOverlayNative = false;
+    m_hasOutputRgbaTime = false;
+}
+
+void GpuPipeline::Release2dOutputs()
+{
+    m_maskPingRTV.Reset(); m_maskPingSRV.Reset(); m_maskPingTex.Reset();
+    m_maskPongRTV.Reset(); m_maskPongSRV.Reset(); m_maskPongTex.Reset();
+    m_currMaskSRV = nullptr;
+    m_bgPingRTV.Reset(); m_bgPingSRV.Reset(); m_bgPingTex.Reset();
+    m_bgPongRTV.Reset(); m_bgPongSRV.Reset(); m_bgPongTex.Reset();
+    m_currBgSRV = nullptr;
+    m_outputRgbaRTV.Reset(); m_outputRgbaSRV.Reset(); m_outputRgbaTex.Reset();
+    m_irRgbaRTV.Reset(); m_irRgbaSRV.Reset(); m_irRgbaTex.Reset();
+    m_depthRgbaRTV.Reset(); m_depthRgbaSRV.Reset(); m_depthRgbaTex.Reset();
+    m_maskMatteRTV.Reset(); m_maskMatteSRV.Reset(); m_maskMatteTex.Reset();
+    m_visOverlayProcRTV.Reset(); m_visOverlayProcSRV.Reset(); m_visOverlayProcTex.Reset();
+    m_maskValid = false;
+    m_bgValid = false;
+    m_validOutputRgba = false;
+    m_validIrRgba = false;
+    m_validDepthRgba = false;
+    m_validMaskMatte = false;
+    m_validVisOverlayProc = false;
 }
 
 bool GpuPipeline::CompileShaders(D3D11Context& d3d, const std::filesystem::path& shaderDir)
@@ -692,6 +715,21 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
     constexpr uint32_t DW = KinectCapture::kDepthWidth;
     constexpr uint32_t DH = KinectCapture::kDepthHeight;
 
+    const bool anyGpuDemand = demand.needDepthCleanup ||
+                              demand.outputRgba || demand.irRgba || demand.depthRgba || demand.maskMatte ||
+                              demand.irRaw || demand.depthRaw || demand.depthRawPreview ||
+                              demand.visOverlayProc || demand.visOverlayNative;
+    if (!anyGpuDemand)
+    {
+        // Still allow raw Color upload if Color Spout/NDI is active on its own
+        if (snap.hasNewColor && snap.colorBgra.size() == static_cast<size_t>(CW) * CH * 4)
+            ctx->UpdateSubresource(m_colorTex.Get(), 0, nullptr, snap.colorBgra.data(), CW * 4, 0);
+        d3d.MarkGpuTimestamp(1);
+        d3d.MarkGpuTimestamp(2);
+        result.ok = true;
+        return result;
+    }
+
     // 1. Upload only changed streams
     if (snap.hasNewColor && snap.colorBgra.size() == static_cast<size_t>(CW) * CH * 4)
         ctx->UpdateSubresource(m_colorTex.Get(), 0, nullptr, snap.colorBgra.data(), CW * 4, 0);
@@ -715,8 +753,10 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
     }
 
     // 2. Depth & BodyIndex Cleanup Compute Pipeline (512x424, dirty-gated to ~30 Hz / settings change)
+    if (demand.needDepthCleanup)
     {
-        DepthCleanupCBData dcb{};
+        DepthCleanupCBData dcb;
+        std::memset(&dcb, 0, sizeof(dcb));
         dcb.dims[0] = DW;
         dcb.dims[1] = DH;
         dcb.emaStrength = settings.temporalEma;
@@ -827,10 +867,12 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
             ctx->CSSetShader(nullptr, nullptr, 0);
         }
     }
+    d3d.MarkGpuTimestamp(1);
 
     // Build GreenscreenCBData
     const bool useDepthMap = settings.UsesDepthMapping();
-    GreenscreenCBData gcb{};
+    GreenscreenCBData gcb;
+    std::memset(&gcb, 0, sizeof(gcb));
     gcb.invOutputSize[0] = 1.0f / static_cast<float>(m_outWidth);
     gcb.invOutputSize[1] = 1.0f / static_cast<float>(m_outHeight);
     gcb.invDepthSize[0] = 1.0f / static_cast<float>(DW);
@@ -895,7 +937,8 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
     gcb.bgSolidColor[2] = settings.bgSolidColor[2];
     gcb.pad4 = 0.0f;
 
-    GsPipelineStateKey gsKey{};
+    GsPipelineStateKey gsKey;
+    std::memset(&gsKey, 0, sizeof(gsKey));
     gsKey.cb = gcb;
     gsKey.outW = m_outWidth;
     gsKey.outH = m_outHeight;
@@ -907,10 +950,19 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
         m_lastGsKey.size() != sizeof(gsKey) ||
         std::memcmp(m_lastGsKey.data(), &gsKey, sizeof(gsKey)) != 0;
 
-    const bool sensorChangedFor2d = snap.hasNewColor || result.updatedCleanDepth || result.updatedBodyIndex ||
-        snap.hasNewIr || snap.hasNewDepthMap || snap.hasNewColorMap || visMaskUploaded;
+    // Decouple Color-dirty vs. Depth/Mask-dirty so out-of-phase 30 Hz Color & Depth
+    // do NOT defeat the dirty-gate and run the entire GPU pipeline at 60 Hz!
+    const bool maskSensorChanged =
+        result.updatedCleanDepth ||
+        result.updatedBodyIndex ||
+        snap.hasNewDepthMap ||
+        visMaskUploaded ||
+        (snap.hasNewIr && settings.greenscreenMode == GreenscreenMode::IrIntensity) ||
+        (snap.hasNewColor && settings.rgbEdgeSnapEnabled && useDepthMap);
 
-    if (gsChanged || sensorChangedFor2d || dimsChanged)
+    const bool colorSensorChanged = snap.hasNewColor || (!useDepthMap && snap.hasNewColorMap);
+
+    if (gsChanged || dimsChanged)
     {
         m_maskValid = false;
         m_bgValid = false;
@@ -918,8 +970,35 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
         m_validIrRgba = false;
         m_validDepthRgba = false;
         m_validMaskMatte = false;
-        if (visMaskUploaded || snap.hasNewDepthMap || gsChanged || dimsChanged)
-            m_validVisOverlayProc = false;
+        m_validVisOverlayProc = false;
+    }
+    else
+    {
+        if (maskSensorChanged)
+        {
+            m_maskValid = false;
+            m_validIrRgba = false;
+            m_validDepthRgba = false;
+            m_validMaskMatte = false;
+            if (visMaskUploaded || snap.hasNewDepthMap)
+                m_validVisOverlayProc = false;
+
+            // Keep OutputRgba locked to true 30 Hz when Color is streaming at 30 FPS;
+            // if Color is slower (e.g. 15 FPS low light) or absent, refresh OutputRgba on mask arrival too.
+            const auto now = std::chrono::steady_clock::now();
+            const double sinceOutMs = m_hasOutputRgbaTime
+                ? std::chrono::duration<double, std::milli>(now - m_lastOutputRgbaTime).count()
+                : 1000.0;
+            if (visMaskUploaded || snap.colorFrameCount == 0 || sinceOutMs >= 34.0)
+                m_validOutputRgba = false;
+        }
+        if (snap.hasNewIr)
+            m_validIrRgba = false;
+        if (colorSensorChanged)
+        {
+            m_validOutputRgba = false;
+            m_bgValid = false;
+        }
     }
 
     const bool irGainChanged = (std::fabs(settings.irPreviewGain - m_lastIrPreviewGain) > 1e-4f);
@@ -953,6 +1032,7 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
 
     if (!needAny2dPass && !needIrRawPass && !needDepthRaw16Pass && !needDepthRaw8Pass && !needVisNativePass)
     {
+        d3d.MarkGpuTimestamp(2);
         result.ok = true;
         return result;
     }
@@ -1141,6 +1221,8 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
                     return result;
                 RunFullscreenPass(ctx, m_psComposite.Get(), m_outputRgbaRTV.Get(), m_outWidth, m_outHeight, srvs, 9);
                 m_validOutputRgba = true;
+                m_lastOutputRgbaTime = std::chrono::steady_clock::now();
+                m_hasOutputRgbaTime = true;
                 result.updatedOutputRgba = true;
             }
 
@@ -1254,6 +1336,7 @@ GpuUpdateResult GpuPipeline::UpdateAndExecute(
         }
     }
 
+    d3d.MarkGpuTimestamp(2);
     result.ok = true;
     return result;
 }

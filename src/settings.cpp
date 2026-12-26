@@ -65,6 +65,11 @@ bool LoadSettings(AppSettings& s)
         in >> j;
 
         s.autoConnect = j.value("autoConnect", s.autoConnect);
+        s.tab2dEnabled = j.value("tab2dEnabled", s.tab2dEnabled);
+        s.tab3dEnabled = j.value("tab3dEnabled", s.tab3dEnabled);
+        s.tabAudioEnabled = j.value("tabAudioEnabled", s.tabAudioEnabled);
+        s.soloActiveTab = j.value("soloActiveTab", s.soloActiveTab);
+        s.pausePreview = j.value("pausePreview", s.pausePreview);
         int res = std::clamp(j.value("outputResolution", static_cast<int>(s.outputResolution)), 0, 3);
         s.outputResolution = static_cast<OutputResolution>(res);
         s.customWidth = std::clamp(j.value("customWidth", s.customWidth), 64, 3840);
@@ -223,6 +228,11 @@ bool SaveSettings(const AppSettings& s)
 {
     json j = {
         {"autoConnect", s.autoConnect},
+        {"tab2dEnabled", s.tab2dEnabled},
+        {"tab3dEnabled", s.tab3dEnabled},
+        {"tabAudioEnabled", s.tabAudioEnabled},
+        {"soloActiveTab", s.soloActiveTab},
+        {"pausePreview", s.pausePreview},
         {"outputResolution", static_cast<int>(s.outputResolution)},
         {"customWidth", s.customWidth},
         {"customHeight", s.customHeight},
